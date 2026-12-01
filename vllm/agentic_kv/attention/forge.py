@@ -97,6 +97,27 @@ class PagedDecodePlan:
             raise ValueError("payloads must share the metadata device")
 
 
+@dataclass(frozen=True)
+class DecodeScratch:
+    partial: torch.Tensor
+    ml: torch.Tensor
+    summary: torch.Tensor
+    scores: torch.Tensor
+
+    @classmethod
+    def allocate(
+        cls, batch: int, jobs: int, score_stride: int, device: torch.device
+    ) -> "DecodeScratch":
+        return cls(
+            torch.empty((jobs, 6, 256), dtype=torch.float16, device=device),
+            torch.empty((jobs, 6, 2), dtype=torch.float32, device=device),
+            torch.empty((batch * 24, 18), dtype=torch.float32, device=device),
+            torch.empty(
+                (batch * 4, score_stride, 8), dtype=torch.float32, device=device
+            ),
+        )
+
+
 class DecodeWorkspace:
     """Reserve per-execution scratch before native KV pool sizing; never grow.
 
@@ -104,22 +125,31 @@ class DecodeWorkspace:
     concurrent executions on different streams. No full reconstructed KV is held.
     """
 
-    def __init__(self, plan: PagedDecodePlan, *, collect_statistics: bool) -> None:
+    def __init__(
+        self,
+        plan: PagedDecodePlan,
+        *,
+        collect_statistics: bool,
+        scratch: DecodeScratch | None = None,
+    ) -> None:
         self.plan = plan
         self.collect_statistics = collect_statistics
-        self.partial = torch.empty(
-            (plan.jobs.shape[0], 6, 256), dtype=torch.float16, device=plan.meta.device
-        )
-        self.ml = torch.empty(
-            (plan.jobs.shape[0], 6, 2), dtype=torch.float32, device=plan.meta.device
-        )
-        self.summary = torch.empty(
-            (plan.batch * 24, 18), dtype=torch.float32, device=plan.meta.device
-        )
         stride = ((plan.max_seq_len + 255) // 256 * 256) if collect_statistics else 1
-        self.scores = torch.empty(
-            (plan.batch * 4, stride, 8), dtype=torch.float32, device=plan.meta.device
-        )
+        jobs = plan.jobs.shape[0]
+        if scratch is None:
+            scratch = DecodeScratch.allocate(plan.batch, jobs, stride, plan.meta.device)
+        if (
+            scratch.partial.shape[0] < jobs
+            or scratch.ml.shape[0] < jobs
+            or scratch.summary.shape[0] < plan.batch * 24
+            or scratch.scores.shape[:2] != (scratch.summary.shape[0] // 6, stride)
+            or scratch.partial.device != plan.meta.device
+        ):
+            raise ValueError("decode plan exceeds reserved scratch")
+        self.partial = scratch.partial[:jobs]
+        self.ml = scratch.ml[:jobs]
+        self.summary = scratch.summary[: plan.batch * 24]
+        self.scores = scratch.scores[: plan.batch * 4]
 
     @property
     def tensor_bytes(self) -> int:

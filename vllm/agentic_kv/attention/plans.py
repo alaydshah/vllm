@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Build bounded Forge launch metadata from codec-packed resident layers."""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+
+from vllm.agentic_kv.attention.backend import DecodeBinding
+from vllm.agentic_kv.attention.forge import (
+    DecodeScratch,
+    DecodeWorkspace,
+    PagedDecodePlan,
+)
+
+_HEADS = 4
+_TILE = 72
+_MAX_SPLITS = 1024
+
+
+@dataclass(frozen=True)
+class ForgeHistoryLayer:
+    """Trusted packed records, with residual row bases indexed by KV head.
+
+    The codec validates record indices against its banks and residual streams.
+    Each head needs an in-bounds base row even if its records have no residual.
+    """
+
+    records: torch.Tensor  # int32 [4, prefix, 4], one 16-byte record per token
+    k_codes: torch.Tensor  # uint8 [rows, 64]
+    v_codes: torch.Tensor  # uint8 [rows, 68], including affine headers
+    k_scales: torch.Tensor  # fp32 [rows]
+    bank_k: torch.Tensor  # fp32 [4, anchors, 256]
+    bank_v: torch.Tensor
+    k_bases: tuple[int, int, int, int]
+    v_bases: tuple[int, int, int, int]
+
+    @property
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.records,
+            self.k_codes,
+            self.v_codes,
+            self.k_scales,
+            self.bank_k,
+            self.bank_v,
+        )
+
+    def validate(self, prefix: int, device: torch.device) -> None:
+        if (
+            self.records.shape != (_HEADS, prefix, 4)
+            or self.k_codes.ndim != 2
+            or self.k_codes.shape[1] != 64
+            or self.k_scales.shape != (self.k_codes.shape[0],)
+            or self.v_codes.ndim != 2
+            or self.v_codes.shape[1] != 68
+            or max(self.k_codes.numel(), self.v_codes.numel()) >= 2**31
+            or self.bank_k.ndim != 3
+            or self.bank_k.shape[0] != _HEADS
+            or self.bank_k.shape[2] != 256
+            or not 0 < self.bank_k.shape[1] <= 65536
+            or self.bank_v.shape != self.bank_k.shape
+            or len(self.k_bases) != _HEADS
+            or len(self.v_bases) != _HEADS
+            or any(not 0 <= row < len(self.k_codes) for row in self.k_bases)
+            or any(not 0 <= row < len(self.v_codes) for row in self.v_bases)
+        ):
+            raise ValueError("invalid resident Forge layer geometry")
+        dtypes = (torch.int32, torch.uint8, torch.uint8, *([torch.float32] * 3))
+        if any(
+            t.dtype != dtype
+            or t.device != device
+            or not t.is_contiguous()
+            or t.data_ptr() % alignment
+            for t, dtype, alignment in zip(self.tensors, dtypes, (16, 1, 4, 4, 16, 16))
+        ):
+            raise ValueError("invalid resident Forge tensor layout")
+
+
+class ForgeBatchPlanner:
+    """One model stream, one GPU metadata buffer and bounded pinned copies."""
+
+    def __init__(
+        self,
+        kernel: Any,
+        layer_names: Sequence[str],
+        rotary: torch.Tensor,
+        lookup: torch.Tensor,
+        *,
+        max_batch: int,
+        max_seq_len: int,
+        copy_slots: int,
+    ) -> None:
+        if (
+            not layer_names
+            or len(set(layer_names)) != len(layer_names)
+            or min(max_batch, max_seq_len, copy_slots) <= 0
+            or max_seq_len > _TILE * _MAX_SPLITS
+        ):
+            raise ValueError("invalid Forge planning capacity")
+        self.device = rotary.device
+        if (
+            self.device.type != "cuda"
+            or rotary.ndim != 2
+            or rotary.shape[1] != 68
+            or lookup.shape != (512, 4)
+            or any(
+                t.dtype != torch.float32
+                or t.device != self.device
+                or not t.is_contiguous()
+                for t in (rotary, lookup)
+            )
+        ):
+            raise ValueError("invalid Forge rotary or lookup tables")
+        self.kernel = kernel
+        self.layers = tuple(layer_names)
+        self.rotary = rotary
+        self.lookup = lookup
+        self.max_batch = max_batch
+        self.max_seq_len = max_seq_len
+        self.copy_slots = copy_slots
+        self.stream = torch.cuda.current_stream(self.device)
+        splits = (max_seq_len + _TILE - 1) // _TILE
+        max_jobs = max_batch * _HEADS * splits
+        words = len(self.layers) * (max_batch * _HEADS * 18 + max_jobs * 8)
+        self._gpu = torch.empty(words, dtype=torch.int64, device=self.device)
+        self._copies = [
+            torch.empty(words, dtype=torch.int64, pin_memory=True)
+            for _ in range(copy_slots)
+        ]
+        self._events = [torch.cuda.Event() for _ in self._copies]
+        self._available = list(range(copy_slots))
+        self._pending: list[int] = []
+        self._scratch = DecodeScratch.allocate(max_batch, max_jobs, 1, self.device)
+        self._routes = torch.full(
+            (max_batch, 2), -1, dtype=torch.int64, device=self.device
+        )
+        self._split_ids = np.arange(splits, dtype=np.int32)
+
+    def _acquire_staging(self) -> int:
+        pending = []
+        for index in self._pending:
+            if self._events[index].query():
+                self._available.append(index)
+            else:
+                pending.append(index)
+        self._pending = pending
+        if not self._available:
+            raise RuntimeError("Forge metadata copies exceed configured capacity")
+        return self._available[-1]
+
+    def build(
+        self,
+        lengths: Sequence[int],
+        histories: Sequence[Mapping[str, ForgeHistoryLayer] | None],
+    ) -> dict[str, DecodeBinding]:
+        batch = len(lengths)
+        if (
+            not 0 < batch <= self.max_batch
+            or len(histories) != batch
+            or not any(history is not None for history in histories)
+            or any(not 0 < n <= self.max_seq_len for n in lengths)
+        ):
+            raise ValueError("native batch exceeds Forge planning capacity")
+        if torch.cuda.current_stream(self.device) != self.stream:
+            raise RuntimeError("Forge batch must use the planner's model stream")
+        prefixes = [
+            next(iter(h.values())).records.shape[1] if h is not None else 0
+            for h in histories
+        ]
+        if any(n <= p or p > len(self.rotary) for n, p in zip(lengths, prefixes)):
+            raise ValueError("Forge decode needs a suffix and valid rotary coverage")
+        counts = [(length + _TILE - 1) // _TILE for length in lengths]
+        rows = batch * _HEADS
+        job_count = sum(counts) * _HEADS
+        words = rows * 18 + job_count * 8
+        index = self._acquire_staging()
+        host = self._copies[index][: words * len(self.layers)]
+        result = {}
+        for i, name in enumerate(self.layers):
+            first = i * words
+            cpu = host[first : first + words]
+            gpu = self._gpu[first : first + words]
+            meta = cpu[: rows * 10].numpy().reshape(rows, 10)
+            pointers = cpu[rows * 10 : rows * 18].numpy().reshape(rows, 8)
+            jobs = cpu[rows * 18 :].view(torch.int32).numpy().reshape(job_count, 16)
+            self._fill_layer(
+                name, histories, lengths, prefixes, counts, meta, pointers, jobs
+            )
+            payloads = tuple(
+                t for h in histories if h is not None for t in h[name].tensors
+            )
+            plan = PagedDecodePlan(
+                meta=gpu[: rows * 10].view(rows, 10),
+                jobs=gpu[rows * 18 :].view(torch.int32).view(job_count, 16),
+                owner_ptrs=gpu[rows * 10 : rows * 18].view(rows, 8),
+                rotary=self.rotary,
+                lookup=self.lookup,
+                payloads=payloads,
+                batch=batch,
+                max_seq_len=max(lengths),
+                tile=_TILE,
+            )
+            workspace = DecodeWorkspace(
+                plan, collect_statistics=False, scratch=self._scratch
+            )
+            result[name] = DecodeBinding(self.kernel, workspace, self._routes[:batch])
+        # The model stream orders writes to the device metadata after prior reads.
+        # Keep the host slot until the copy event, including on asynchronous errors.
+        self._available.pop()
+        self._gpu[: len(host)].copy_(host, non_blocking=True)
+        self._events[index].record(self.stream)
+        self._pending.append(index)
+        return result
+
+    def _fill_layer(
+        self, name, histories, lengths, prefixes, counts, meta, pointers, jobs
+    ):
+        # Dense rows in a mixed batch need valid resource bases but read no history.
+        dummy = next(h[name] for h in histories if h is not None)
+        first_job = 0
+        meta.fill(0)
+        jobs.fill(0)
+        pointers.fill(0)
+        for row, (history, length, prefix, count) in enumerate(
+            zip(histories, lengths, prefixes, counts)
+        ):
+            layer = history[name] if history is not None else dummy
+            base_ptrs = [tensor.data_ptr() for tensor in layer.tensors]
+            split = self._split_ids[:count]
+            for head in range(_HEADS):
+                bh = row * _HEADS + head
+                pointers[bh, :6] = base_ptrs
+                meta[bh] = (
+                    head * prefix,
+                    prefix,
+                    length - prefix,
+                    0,
+                    layer.k_bases[head] * 64,
+                    layer.v_bases[head] * 68,
+                    0,
+                    first_job,
+                    count,
+                    layer.k_bases[head],
+                )
+                part = jobs[first_job : first_job + count]
+                part[:, 0] = bh
+                part[:, 1] = split
+                part[:, 2] = split * _TILE
+                part[:, 3] = np.minimum(part[:, 2] + _TILE, length)
+                part[:, 4] = prefix
+                part[:, 5] = length
+                part[:, 6:10] = (
+                    head * prefix,
+                    layer.k_bases[head] * 64,
+                    layer.v_bases[head] * 68,
+                    layer.k_bases[head],
+                )
+                part[:, 10] = head * layer.bank_k.shape[1] * 256
+                part[:, 12] = first_job + split
+                first_job += count

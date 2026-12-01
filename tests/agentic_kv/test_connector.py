@@ -8,7 +8,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm.agentic_kv.connector import AgenticKVConnector, AgenticKVMetadata
+from vllm.agentic_kv.connector import (
+    AgenticKVConnector,
+    AgenticKVMetadata,
+    AgenticKVReady,
+)
 from vllm.agentic_kv.history import HistoryDescriptor, HistoryKey, SavedHistory
 from vllm.config import KVTransferConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
@@ -27,7 +31,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
 )
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
@@ -63,20 +67,27 @@ def setup():
                 ),
                 kv_connector_extra_config={
                     "history_namespace": "test-engine",
-                    "history_capacity_bytes": 300,
+                    "history_capacity_bytes": 16_000 if forge else 300,
                     "history_max_entries": 3,
+                    "experimental_resident_decode": forge,
                 },
             ),
             use_v2_model_runner=True,
             speculative_config=None,
             parallel_config=ParallelConfig(),
-            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+            scheduler_config=SimpleNamespace(
+                disable_hybrid_kv_cache_manager=False, max_num_seqs=1
+            ),
+            model_config=SimpleNamespace(max_model_len=256),
+            max_concurrent_batches=2,
         )
         connector = KVConnectorFactory.create_connector(
             config, KVConnectorRole.SCHEDULER, cache
         )
         assert isinstance(connector, AgenticKVConnector)
-        manager = KVCacheManager(cache, 256, 16, 16, enable_caching=True)
+        manager = KVCacheManager(
+            cache, 256, 16, 16, enable_caching=True, log_stats=forge
+        )
         connector.bind_kv_cache_manager(manager)
         return connector, manager, config, cache
 
@@ -294,22 +305,55 @@ def test_native_scheduler_admits_suffix_and_owns_delayed_free(setup):
     assert connector.history_store.evict("saved") is history
 
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.version.hip), reason="ROCm"
-)
+def _forge_device():
+    if not (torch.cuda.is_available() and torch.version.hip):
+        pytest.skip("Forge requires ROCm")
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    if not torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx950"):
+        pytest.skip("Forge requires gfx950")
+    return device
+
+
+def _constant_history_layer(prefix, value, device):
+    from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
+
+    # Zero K and unit scales give an independent dense reference.
+    records = torch.tensor([0, 0x3C003C00, -1, -1], device=device, dtype=torch.int32)
+    return ForgeHistoryLayer(
+        records.repeat(4, prefix, 1),
+        torch.zeros((1, 64), device=device, dtype=torch.uint8),
+        torch.zeros((1, 68), device=device, dtype=torch.uint8),
+        torch.zeros(1, device=device),
+        torch.zeros((4, 1, 256), device=device),
+        torch.full((4, 1, 256), value, device=device, dtype=torch.float32),
+        (0, 0, 0, 0),
+        (0, 0, 0, 0),
+    )
+
+
+def _forge_planner(device, max_batch, max_seq_len):
+    from vllm.agentic_kv.attention.forge import load_paged_forge
+    from vllm.agentic_kv.attention.plans import ForgeBatchPlanner
+
+    return ForgeBatchPlanner(
+        load_paged_forge(),
+        ("layer",),
+        torch.zeros((max_seq_len, 68), device=device),
+        torch.zeros((512, 4), device=device),
+        max_batch=max_batch,
+        max_seq_len=max_seq_len,
+        copy_slots=2,
+    )
+
+
 def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypatch):
-    """One scheduled request reaches Forge using the native connector callbacks."""
+    """A worker-ready history serves growing native decode and survives cancellation."""
+    device = _forge_device()
     from tests.v1.core.utils import create_scheduler
     from vllm.agentic_kv.attention.backend import (
-        DecodeBinding,
         ForgeAttentionBackend,
         ForgeAttentionImpl,
         ForgeMetadataBuilder,
-    )
-    from vllm.agentic_kv.attention.forge import (
-        DecodeWorkspace,
-        PagedDecodePlan,
-        load_paged_forge,
     )
     from vllm.agentic_kv.worker import ResidentDecode
     from vllm.distributed.kv_transfer import kv_transfer_state
@@ -323,19 +367,14 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.states import RequestState
 
-    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"):
-        pytest.skip("Forge requires gfx950")
-
     admission, manager, config, cache_config = setup(3, forge=True)
-    config.kv_transfer_config.kv_connector_extra_config[
-        "experimental_resident_decode"
-    ] = True
     connector = KVConnectorFactory.create_connector(
         config, KVConnectorRole.WORKER, cache_config
     )
     assert isinstance(connector, AgenticKVConnector)
     monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", connector)
     scheduler = create_scheduler(
+        max_num_seqs=1,
         num_blocks=3,
         max_num_batched_tokens=128,
         max_model_len=256,
@@ -346,77 +385,47 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
     scheduler.kv_cache_manager = manager
     scheduler.connector = admission
     req = request(tokens=list(range(17)))
-    history = SavedHistory(
-        "fixed",
-        16,
-        16,
-        "bank1",
-        100,
-        object(),
-        HistoryKey("test-engine", 16, 16, req.block_hashes[0]),
+    descriptor = HistoryDescriptor(
+        "fixed", "bank1", 16, HistoryKey("test-engine", 16, 16, req.block_hashes[0])
     )
-
-    device = torch.device("cuda", torch.accelerator.current_device_index())
-    # Zero K, unit V and absent corrections give an independent dense reference.
-    records = torch.tensor(
-        [[0, 0x3C003C00, -1, -1]] * 64, device=device, dtype=torch.int32
+    resident = ResidentDecode(
+        "test-engine",
+        _forge_planner(device, 1, 256),
+        capacity_bytes=16_000,
+        max_entries=2,
     )
-    payloads = (
-        records,
-        torch.zeros(64, device=device, dtype=torch.uint8),
-        torch.zeros(68, device=device, dtype=torch.uint8),
-        torch.zeros(1, device=device),
-        torch.zeros(256, device=device),
-        torch.ones(256, device=device),
-    )
-    plan = PagedDecodePlan(
-        meta=torch.tensor(
-            [[h * 16, 16, 1, 0, 0, 0, 0, h, 1, 0] for h in range(4)],
-            device=device,
-        ),
-        jobs=torch.tensor(
-            [
-                [h, 0, 0, 17, 16, 17, h * 16, 0, 0, 0, 0, 0, h, 0, 0, 0]
-                for h in range(4)
-            ],
-            device=device,
-            dtype=torch.int32,
-        ),
-        owner_ptrs=torch.tensor(
-            [[*(tensor.data_ptr() for tensor in payloads), 0, 0]] * 4,
-            device=device,
-        ),
-        rotary=torch.zeros(16, 68, device=device),
-        lookup=torch.zeros(512, 4, device=device),
-        payloads=payloads,
-        batch=1,
-        max_seq_len=17,
-    )
-    binding = DecodeBinding(
-        load_paged_forge(),
-        DecodeWorkspace(plan, collect_statistics=False),
-        torch.full((1, 2), -1, dtype=torch.int64, device=device),
-    )
+    connector.install_resident_decode(resident)
+    packed = {"layer": _constant_history_layer(16, 1, device)}
     ready = torch.cuda.Event()
-    with pytest.raises(ValueError, match="not ready"):
-        ResidentDecode(
-            HistoryDescriptor.from_history(history), 17, {"layer": binding}, ready
-        )
+    assert not connector.register_resident_history(descriptor, packed, ready)
+    assert admission.get_num_new_matched_tokens(req, 0) == (0, False)
     ready.record()
     ready.synchronize()
-    connector.install_resident_decode(
-        ResidentDecode(
-            HistoryDescriptor.from_history(history), 17, {"layer": binding}, ready
-        )
+    assert connector.register_resident_history(descriptor, packed, ready)
+    assert not connector.register_resident_history(
+        replace(descriptor, entry_id="over-budget"), packed, ready
     )
-    assert admission.history_store.reserve("fixed", 100)
-    admission.history_store.publish("fixed", history)
+    assert admission.get_num_new_matched_tokens(req, 0) == (0, False)
+
+    kv = torch.zeros(3, 4, 16, 512, device=device, dtype=torch.bfloat16)
+    worker = ActiveKVConnector(config, {"layer": kv})
+    with override_forward_context(ForwardContext({}, {}, {})):
+        registration = worker.no_forward(scheduler.schedule()).kv_connector_output
+    ready_credit = registration.kv_connector_worker_meta
+    wire = MsgpackEncoder().encode(ready_credit)
+    assert len(wire) == 1
+    registration.kv_connector_worker_meta = MsgpackDecoder(AgenticKVReady).decode(wire)
+    scheduler._update_from_kv_xfer_finished(registration)
+    assert admission.history_store.resident_bytes == resident.resident_bytes > 0
+    assert admission.get_num_new_matched_tokens(
+        request("prefill", list(range(18))), 0
+    ) == (0, False)
+
     scheduler.add_request(req)
     scheduled = scheduler.schedule()
     assert scheduled.num_scheduled_tokens == {"A": 1}
     assert scheduled.has_sync_kv_loads
     (native_block,) = scheduled.scheduled_new_reqs[0].block_ids[0]
-
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.req_states = RequestState(1, 256, 8, 0, 256, device)
     runner.block_tables = BlockTables([16], 1, 8, [2], device, [16])
@@ -428,30 +437,6 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
     runner.is_last_pp_rank = False
     runner.pcp_manager = None
     runner.add_requests(scheduled)
-    runner.block_tables.apply_staged_writes()
-    (table,), (slots,) = runner.prepare_attn(
-        SimpleNamespace(
-            idx_mapping=torch.tensor([0], dtype=torch.int32, device=device),
-            num_reqs_after_padding=1,
-            query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=device),
-            positions=torch.tensor([16], dtype=torch.int64, device=device),
-            num_tokens_after_padding=1,
-        )
-    )
-    assert slots.item() == native_block * 16
-    layer_metadata = ForgeMetadataBuilder(None, [], None, device).build(
-        0,
-        SimpleNamespace(
-            causal=True,
-            max_query_len=1,
-            num_reqs=1,
-            num_actual_tokens=1,
-            block_table_tensor=table,
-            slot_mapping=slots,
-            seq_lens_cpu_upper_bound=torch.tensor([17]),
-        ),
-    )
-    kv = torch.zeros(3, 4, 16, 512, device=device, dtype=torch.bfloat16)
     layer = SimpleNamespace(
         layer_name="layer",
         impl=ForgeAttentionImpl(24, 256, 0.0625, 4, None, None, "auto"),
@@ -459,14 +444,9 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
         _k_scale=torch.ones((), device=device),
         _v_scale=torch.ones((), device=device),
     )
-    worker = ActiveKVConnector(config, {"layer": kv})
-    context = ForwardContext(
-        {"layer": layer}, {"layer": layer_metadata}, {"layer": slots}
-    )
+    builder = ForgeMetadataBuilder(None, [], None, device)
     query = torch.zeros(1, 24, 256, device=device, dtype=torch.bfloat16)
     key = torch.zeros(1, 4, 256, device=device, dtype=torch.bfloat16)
-    value = torch.full_like(key, 18)
-    output = torch.empty_like(query)
     completion = torch.cuda.Event()
 
     class ControlledCompletion:
@@ -479,34 +459,118 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
             return self.allow_query and completion.query()
 
     controlled = ControlledCompletion()
-    with override_forward_context(context):
-        worker.pre_forward(scheduled, request_ids=["A"])
-        dep = unified_kv_cache_update(key, value, "layer")
-        unified_attention_with_output(
-            query, key, value, output, "layer", kv_cache_dummy_dep=dep
-        )
-        # Keep the real GPU event and force a reproducible pending observation.
-        with monkeypatch.context() as patch:
-            patch.setattr(torch.cuda, "Event", lambda: controlled)
-            worker.finish_forward()
-        assert worker.post_forward(set()).finished_sending is None
 
-        scheduler.finish_requests(["A"], RequestStatus.FINISHED_ABORTED)
-        finished = scheduler.schedule()
-        runner.finish_requests(finished)
+    def enqueue(step, position, value_for_token, hold_completion=False):
+        runner.block_tables.apply_staged_writes()
+        (table,), (slots,) = runner.prepare_attn(
+            SimpleNamespace(
+                idx_mapping=torch.tensor([0], dtype=torch.int32, device=device),
+                num_reqs_after_padding=1,
+                query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=device),
+                positions=torch.tensor([position], dtype=torch.int64, device=device),
+                num_tokens_after_padding=1,
+            )
+        )
+        assert slots.item() == native_block * 16 + position - 16
+        meta = builder.build(
+            0,
+            SimpleNamespace(
+                causal=True,
+                max_query_len=1,
+                num_reqs=1,
+                num_actual_tokens=1,
+                block_table_tensor=table,
+                slot_mapping=slots,
+                seq_lens_cpu_upper_bound=torch.tensor([position + 1]),
+            ),
+        )
+        context = ForwardContext({"layer": layer}, {"layer": meta}, {"layer": slots})
+        output = torch.empty_like(query)
+        value = torch.full_like(key, value_for_token)
+        with override_forward_context(context):
+            worker.pre_forward(step, request_ids=["A"])
+            dep = unified_kv_cache_update(key, value, "layer")
+            unified_attention_with_output(
+                query, key, value, output, "layer", kv_cache_dummy_dep=dep
+            )
+            # Force a pending observation while retaining the real GPU event.
+            with monkeypatch.context() as patch:
+                if hold_completion:
+                    patch.setattr(torch.cuda, "Event", lambda: controlled)
+                worker.finish_forward()
+            reply = worker.post_forward(set())
+        assert reply.finished_sending is None
+        return output, reply
+
+    first, reply = enqueue(scheduled, 16, 18)
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(["A"], {"A": 0}, [[17]], kv_connector_output=reply),
+    )
+    second_step = scheduler.schedule()
+    assert second_step.num_scheduled_tokens == {"A": 1}
+    assert second_step.kv_connector_metadata.continuing_histories == {"A": descriptor}
+    runner.update_requests(second_step)
+    assert runner.req_states.num_computed_tokens_np[0] == 17
+    second, _ = enqueue(second_step, 17, 20, hold_completion=True)
+    scheduler.finish_requests(["A"], RequestStatus.FINISHED_ABORTED)
+    finished = scheduler.schedule()
+    runner.finish_requests(finished)
+    with override_forward_context(ForwardContext({}, {}, {})):
         assert runner.req_states.num_reqs == 0
-        assert "A" in scheduler.requests
         assert admission.history_store.evict("fixed") is None
         assert worker.no_forward(finished).kv_connector_output is None
         assert scheduler.has_requests()
-
         completion.synchronize()
         controlled.allow_query = True
-        torch.testing.assert_close(output, torch.full_like(query, 2), rtol=0, atol=0)
-        torch.testing.assert_close(kv[native_block, :, 0, 256:], value[0])
         completed = worker.no_forward(scheduler.schedule()).kv_connector_output
-        assert completed.finished_sending == {"A"}
-        scheduler._update_from_kv_xfer_finished(completed)
-        assert "A" not in scheduler.requests
-        assert admission.history_store.evict("fixed") is history
-        assert not scheduler.has_requests()
+    assert completed.finished_sending == {"A"}
+    scheduler._update_from_kv_xfer_finished(completed)
+    assert "A" not in scheduler.requests
+    assert admission.history_store.evict("fixed") is not None
+    assert not scheduler.has_requests()
+    torch.testing.assert_close(first, torch.full_like(query, 2), rtol=0, atol=0)
+    torch.testing.assert_close(second, torch.full_like(query, 3), rtol=0, atol=0)
+    assert bool((kv[native_block, :, 1, 256:] == 20).all())
+
+
+def test_forge_planner_reads_distinct_histories_in_mixed_batch():
+    """Packed owners follow row order across a split boundary and a dense row."""
+    device = _forge_device()
+    from vllm.agentic_kv.attention.forge import paged_decode
+
+    planner = _forge_planner(device, 3, 80)
+    long = {"layer": _constant_history_layer(64, 1, device)}
+    short = {"layer": _constant_history_layer(16, 2, device)}
+    binding = planner.build([4, 17, 80], [None, short, long])["layer"]
+    query = torch.zeros((3, 4, 6, 256), device=device, dtype=torch.bfloat16)
+    out = torch.empty_like(query)
+    key = torch.zeros((3, 16, 4, 256), device=device, dtype=torch.bfloat16)
+    value = torch.empty_like(key)
+    value[:, ...] = torch.tensor([6, 4, 19], device=device, dtype=torch.bfloat16).view(
+        3, 1, 1, 1
+    )
+    table = torch.tensor([[1], [2], [0]], device=device, dtype=torch.int32)
+    paged_decode(
+        binding.kernel, binding.workspace, query, out, key, value, table, binding.routes
+    )
+    # Queue another read on the same device metadata without synchronizing.
+    reordered = planner.build([80, 4, 17], [long, None, short])["layer"]
+    reordered_out = torch.empty_like(out)
+    paged_decode(
+        reordered.kernel,
+        reordered.workspace,
+        query,
+        reordered_out,
+        key,
+        value,
+        table[[2, 0, 1]],
+        reordered.routes,
+    )
+    expected = torch.tensor([4, 3, 2], device=device, dtype=torch.bfloat16).view(
+        3, 1, 1, 1
+    )
+    torch.testing.assert_close(out, expected.expand_as(out), rtol=0, atol=0)
+    torch.testing.assert_close(
+        reordered_out, expected[[2, 0, 1]].expand_as(out), rtol=0, atol=0
+    )

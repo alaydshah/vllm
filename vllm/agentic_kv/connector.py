@@ -1,21 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Connector for ready compressed histories.
+"""Connector for ready compressed histories and their GPU read leases."""
 
-Scheduler-side lookup uses CPU descriptors. The experimental worker handoff
-accepts one explicitly installed, prebuilt decode shape.
-"""
-
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from vllm.agentic_kv.history import HistoryDescriptor, HistoryLease
+from vllm.agentic_kv.history import HistoryDescriptor, HistoryLease, SavedHistory
 from vllm.agentic_kv.store import HistoryStore
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorWorkerMetadata,
     SupportsHMA,
 )
 from vllm.v1.core.external_prefix_manager import (
@@ -25,6 +23,9 @@ from vllm.v1.core.external_prefix_manager import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
+    from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
     from vllm.agentic_kv.worker import ResidentDecode
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -47,6 +48,14 @@ class AgenticKVMetadata(KVConnectorMetadata):
 
 
 @dataclass
+class AgenticKVReady(KVConnectorWorkerMetadata):
+    histories: tuple[tuple[HistoryDescriptor, int], ...]
+
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
+        raise ValueError("Agentic KV readiness requires exactly one worker")
+
+
+@dataclass
 class _Admission:
     lease: HistoryLease
     allocated: bool = False
@@ -63,6 +72,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
         self._resident_decode: ResidentDecode | None = None
+        self._ready_histories: list[tuple[HistoryDescriptor, int]] = []
         if not vllm_config.use_v2_model_runner or vllm_config.speculative_config:
             raise ValueError("Agentic KV requires v2 runner without speculation")
         parallel = vllm_config.parallel_config
@@ -73,13 +83,15 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                 "pipeline_parallel_size",
                 "decode_context_parallel_size",
                 "prefill_context_parallel_size",
+                "data_parallel_size",
             )
         ):
             raise ValueError("Agentic KV currently requires single-worker execution")
         extra = self._kv_transfer_config.kv_connector_extra_config
-        if role == KVConnectorRole.WORKER and (
-            extra.get("experimental_resident_decode") is not True
-        ):
+        self._resident_decode_enabled = (
+            extra.get("experimental_resident_decode") is True
+        )
+        if role == KVConnectorRole.WORKER and not self._resident_decode_enabled:
             raise NotImplementedError("Agentic KV worker reader is not installed")
         self.namespace = extra["history_namespace"]
         if not isinstance(self.namespace, str) or not self.namespace:
@@ -146,6 +158,14 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if lease is None:
             return 0, False
+        if (
+            self._resident_decode_enabled
+            and request.num_prompt_tokens - lease.history.prefix_tokens != 1
+        ):
+            if req_id in self._admissions:
+                raise ValueError("retry changed the resident decode query length")
+            self.history_store.release(lease)
+            return 0, False
         try:
             register_external_prefix_coverage(
                 manager, request, lease.history.prefix_tokens
@@ -209,6 +229,30 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         return self.request_finished(request, [])
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
+        worker_meta = connector_output.kv_connector_worker_meta
+        if worker_meta is not None:
+            if not isinstance(worker_meta, AgenticKVReady):
+                raise TypeError("unexpected Agentic KV readiness metadata")
+            for descriptor, num_bytes in worker_meta.histories:
+                if descriptor.key.namespace != self.namespace:
+                    raise ValueError("ready history namespace does not match scheduler")
+                history = SavedHistory(
+                    entry_id=descriptor.entry_id,
+                    prefix_tokens=descriptor.key.prefix_tokens,
+                    block_size=descriptor.block_size,
+                    bank_version=descriptor.bank_version,
+                    resident_bytes=num_bytes,
+                    payload=None,
+                    key=descriptor.key,
+                )
+                job_id = history.entry_id
+                if not self.history_store.reserve(job_id, num_bytes):
+                    raise ValueError("ready history exceeds scheduler capacity")
+                try:
+                    self.history_store.publish(job_id, history)
+                except Exception:
+                    self.history_store.abort(job_id)
+                    raise
         for req_id in connector_output.finished_sending or ():
             if req_id not in self._awaiting_completion:
                 raise ValueError("unexpected history reader completion")
@@ -216,12 +260,55 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._awaiting_completion.remove(req_id)
 
     def install_resident_decode(self, worker: "ResidentDecode") -> None:
-        """Install an explicitly prepared worker fixture before admission."""
+        """Install a bounded worker catalog before admission."""
         if self.role != KVConnectorRole.WORKER or self._resident_decode is not None:
             raise ValueError("resident decode requires an unbound worker connector")
-        if worker.descriptor.key.namespace != self.namespace:
+        if worker.namespace != self.namespace:
             raise ValueError("resident history namespace does not match this worker")
+        if (
+            worker.capacity_bytes > self.history_store.capacity_bytes
+            or worker.max_entries > self.history_store.max_entries
+        ):
+            raise ValueError("resident worker capacity exceeds scheduler budget")
+        model_config = self._vllm_config.model_config
+        max_num_seqs = self._vllm_config.scheduler_config.max_num_seqs
+        if (
+            model_config is None
+            or worker.planner.max_batch < max_num_seqs
+            or worker.planner.max_seq_len < model_config.max_model_len
+            or worker.planner.copy_slots < self._vllm_config.max_concurrent_batches
+        ):
+            raise ValueError(
+                "resident planner capacity does not cover native execution"
+            )
         self._resident_decode = worker
+
+    def register_resident_history(
+        self,
+        descriptor: HistoryDescriptor,
+        layers: Mapping[str, "ForgeHistoryLayer"],
+        ready: "torch.cuda.Event",
+    ) -> bool:
+        worker = self._resident_decode
+        if worker is None:
+            raise RuntimeError("resident decode catalog is not installed")
+        if any(
+            group.kv_cache_spec.block_size != descriptor.block_size
+            for group in self._kv_cache_config.kv_cache_groups
+        ):
+            raise ValueError("resident history uses an incompatible page size")
+        num_bytes = worker.register(descriptor, layers, ready)
+        if num_bytes is None:
+            return False
+        self._ready_histories.append((descriptor, num_bytes))
+        return True
+
+    def build_connector_worker_meta(self) -> AgenticKVReady | None:
+        if not self._ready_histories:
+            return None
+        ready = AgenticKVReady(tuple(self._ready_histories))
+        self._ready_histories.clear()
+        return ready
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         if not isinstance(connector_metadata, AgenticKVMetadata):
@@ -229,7 +316,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         worker = self._resident_decode
         if connector_metadata.histories or connector_metadata.continuing_histories:
             if worker is None:
-                raise RuntimeError("resident decode fixture is not installed")
+                raise RuntimeError("resident decode catalog is not installed")
             worker.track_admissions(connector_metadata.histories)
         super().bind_connector_metadata(connector_metadata)
 
