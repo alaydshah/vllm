@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.external_prefix_manager import (
     configure_external_prefix_groups,
     withdraw_external_prefix_coverage,
@@ -33,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MambaSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -51,23 +53,34 @@ def setup():
         max_num_seqs=1,
         prefill_queries=1,
         save_tokens=0,
+        gdn=False,
     ):
         heads, size, dtype = (
             (4, 256, torch.bfloat16) if forge else (1, 1, torch.float32)
         )
-        cache = configure_external_prefix_groups(
-            KVCacheConfig(
-                num_blocks,
-                [],
-                [
-                    KVCacheGroupSpec(
-                        ["layer"],
-                        FullAttentionSpec(
-                            block_size, num_kv_heads=heads, head_size=size, dtype=dtype
-                        ),
-                    )
-                ],
+        groups = [
+            KVCacheGroupSpec(
+                ["layer"],
+                FullAttentionSpec(
+                    block_size, num_kv_heads=heads, head_size=size, dtype=dtype
+                ),
             )
+        ]
+        if gdn:
+            groups.append(
+                KVCacheGroupSpec(
+                    ["gdn"],
+                    MambaSpec(
+                        block_size,
+                        shapes=((3, 48), (1, 16, 16)),
+                        dtypes=(torch.bfloat16, torch.float32),
+                        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+                        mamba_cache_mode="align",
+                    ),
+                )
+            )
+        cache = configure_external_prefix_groups(
+            KVCacheConfig(num_blocks, [], groups), enable_gdn=gdn
         )
         config = SimpleNamespace(
             kv_transfer_config=KVTransferConfig(
@@ -84,6 +97,7 @@ def setup():
                     "resident_prefill_max_queries": prefill_queries,
                     "resident_save_max_tokens": save_tokens,
                     "resident_save_candidate_bytes": 13_000 if save_tokens else 0,
+                    "resident_gdn_max_checkpoints": int(gdn),
                 },
             ),
             use_v2_model_runner=True,
@@ -153,6 +167,73 @@ def test_pending_save_is_a_miss_without_waiting(setup):
     connector, _, _, _ = setup()
     assert connector.history_store.reserve("pending", 100)
     assert connector.get_num_new_matched_tokens(request(), 0) == (0, False)
+
+
+def test_hybrid_checkpoint_replacement_capacity_and_retry(setup):
+    admission, manager, _, _ = setup(
+        12,
+        forge=True,
+        gdn=True,
+        save_tokens=32,
+        prefill_queries=4,
+    )
+    gdn = admission._gdn
+    pool = manager.block_pool
+    source = request("source", list(range(35)))
+    competing = request("competing", [203] * 35)
+
+    def allocate_and_capture(req):
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, 16) is not None
+        offers = manager.take_boundary_state_offloads()[req.request_id]
+        gdn.capture(req.request_id, offers)
+
+    allocate_and_capture(source)
+    older = gdn.captured["source"].blocks[1]
+    allocate_and_capture(competing)
+    assert set(gdn.captured) == {"source"}
+    manager.free(competing)
+    source.num_computed_tokens = 16
+    allocate_and_capture(source)
+    newest = gdn.captured["source"].blocks[1]
+    assert newest is not older and older.ref_cnt == 1 and newest.ref_cnt == 2
+
+    page_ids = manager.get_block_ids("source")
+    source.num_computed_tokens = 32
+    source.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    assert admission.request_finished_all_groups(source, page_ids) == (True, None)
+    descriptor = admission._pending_save.descriptor
+    assert descriptor.key.prefix_tokens == 32
+    admission.update_connector_output(
+        KVConnectorOutput(
+            finished_sending={"source"},
+            kv_connector_worker_meta=AgenticKVReady(((descriptor, 100),)),
+        )
+    )
+    manager.free(source)
+    assert newest.ref_cnt == 1 and older.ref_cnt == 0
+    pool.evict_blocks(set(page_ids[0]))
+
+    # Native capacity failure can be retried using the same connector lease.
+    manager.new_step_starts()
+    held = pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    resumed = request("resumed", list(range(35)))
+    assert admission.get_num_new_matched_tokens(resumed, 0) == (32, False)
+    assert manager.allocate_slots(resumed, 3, num_external_computed_tokens=32) is None
+    assert newest.ref_cnt == 1
+    pool.free_blocks(held)
+    assert admission.get_num_new_matched_tokens(resumed, 0) == (32, False)
+    assert (
+        manager.allocate_slots(resumed, 3, num_external_computed_tokens=32) is not None
+    )
+    dense_tail, gdn_row = manager.get_block_ids("resumed")
+    assert len(dense_tail) == 1
+    assert gdn_row[:2] == [pool.null_block.block_id, newest.block_id]
+    assert len(gdn_row) == 3 and newest.ref_cnt == 2
+    manager.free(resumed)
+    assert newest.ref_cnt == 1
+    admission.shutdown()
+    assert newest.ref_cnt == 0
 
 
 def test_failed_native_admission_retries_same_lease_and_defers_release(setup):
@@ -362,9 +443,114 @@ def _forge_planner(device, max_batch, max_seq_len):
     )
 
 
+def _prepare_hybrid_return(config, cache_config, caches, new_request, query_count):
+    from vllm.agentic_kv.attention.backend import ForgeAiterMetadataBuilder
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        MambaStateCopyFuncCalculator,
+    )
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    device = caches["layer"].device
+    prefix = new_request.num_computed_tokens
+    page = config.cache_config.block_size
+    tables = BlockTables(
+        [page, page],
+        1,
+        query_count,
+        [2, 4],
+        device,
+        [page, page],
+        external_prefix_groups=[True, False],
+    )
+    tables.append_block_ids(0, new_request.block_ids, overwrite=True)
+    tables.apply_staged_writes()
+    idx = torch.zeros(1, dtype=torch.int32, device=device)
+    starts = np.array([0, query_count], dtype=np.int32)
+    positions = torch.arange(prefix, prefix + query_count, device=device)
+    seq_lens = torch.tensor([prefix + query_count], dtype=torch.int32)
+    batch = SimpleNamespace(
+        idx_mapping=idx,
+        num_reqs=1,
+        num_tokens=query_count,
+        query_start_loc=torch.from_numpy(starts).to(device),
+        query_start_loc_np=starts,
+        positions=positions,
+        seq_lens=seq_lens.to(device),
+        seq_lens_cpu_upper_bound=seq_lens,
+        num_scheduled_tokens=np.array([query_count]),
+        is_prefilling_np=np.array([True]),
+        dcp_local_seq_lens=None,
+        prompt_lens=None,
+        external_prefix_lengths=np.array([prefix], dtype=np.int64),
+    )
+    native_tables = tables.gather_block_tables(idx, num_reqs_padded=1)
+    slots = tables.compute_slot_mappings(
+        idx,
+        batch.query_start_loc,
+        positions,
+        num_tokens_padded=query_count,
+        external_prefix_lengths=torch.tensor([prefix], device=device),
+    )
+    attention_page = new_request.block_ids[0][-1]
+    read_state, write_state = new_request.block_ids[1][-2:]
+    assert slots[0].tolist() == [attention_page * page + i for i in range(query_count)]
+    assert slots[1].tolist() == [write_state * page + i for i in range(query_count)]
+
+    config.compilation_config.static_forward_context["gdn"] = SimpleNamespace(
+        kv_cache=caches["gdn"]
+    )
+    model_state = MambaHybridModelState.__new__(MambaHybridModelState)
+    model_state.vllm_config = config
+    model_state.cache_config = config.cache_config
+    model_state.device = device
+    model_state.max_num_reqs = 1
+    model_state.rope_state = model_state.prompt_embeds_state = None
+    model_state._align_mode = True
+    model_state.recoverssm = model_state._mamba_ctx = model_state._mamba_spec = None
+    model_state._mamba_group_ids = []
+    copy_funcs = MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+    model_state._mamba_state_copy_funcs = {
+        MambaAttentionBackendEnum.GDN_ATTN: copy_funcs
+    }
+    model_state.num_accepted_tokens_gpu = torch.ones_like(idx)
+    model_state._mamba_state_idx_gpu = torch.zeros_like(idx)
+    model_state._mamba_src_col_gpu = torch.empty_like(idx)
+    model_state._mamba_src_off_gpu = torch.empty_like(idx)
+    model_state.add_request(0, new_request)
+    model_state.preprocess_state(
+        batch,
+        native_tables,
+        cache_config,
+        torch.tensor([prefix], dtype=torch.int32, device=device),
+    )
+    for state in caches["gdn"]:
+        torch.testing.assert_close(
+            state[write_state], state[read_state], rtol=0, atol=0
+        )
+
+    forge = ForgeAiterMetadataBuilder.__new__(ForgeAiterMetadataBuilder)
+    gdn = GDNAttentionMetadataBuilder(
+        cache_config.kv_cache_groups[1].kv_cache_spec, ["gdn"], config, device
+    )
+    groups = [
+        [SimpleNamespace(get_metadata_builder=lambda _: forge, layer_names=["layer"])],
+        [SimpleNamespace(get_metadata_builder=lambda _: gdn, layer_names=["gdn"])],
+    ]
+    metadata = model_state.prepare_attn(
+        batch, CUDAGraphMode.NONE, native_tables, slots, groups, cache_config
+    )
+    assert metadata["gdn"].prefill_state_indices.tolist() == [write_state]
+    assert metadata["gdn"].prefill_has_initial_state.tolist() == [True]
+    return slots[0], metadata
+
+
 @pytest.mark.parametrize("reject", [False, True], ids=["publish", "reject"])
+@pytest.mark.parametrize("gdn", [False, True], ids=["attention", "gdn-hybrid"])
 def test_native_finish_saves_pages_and_returning_turn_reads_history(
-    setup, monkeypatch, reject
+    setup, monkeypatch, reject, gdn
 ):
     device = _forge_device()
     pytest.importorskip("aiter.ops.triton.unified_attention")
@@ -381,8 +567,14 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
     page = 64
+    num_blocks = 8 if gdn else 5
     admission, manager, config, cache_config = setup(
-        5, forge=True, block_size=page, save_tokens=2 * page
+        num_blocks,
+        forge=True,
+        block_size=page,
+        save_tokens=2 * page,
+        gdn=gdn,
+        prefill_queries=3 if gdn else 1,
     )
     connector = KVConnectorFactory.create_connector(
         config, KVConnectorRole.WORKER, cache_config
@@ -390,7 +582,7 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
     monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", connector)
     scheduler = create_scheduler(
         max_num_seqs=1,
-        num_blocks=5,
+        num_blocks=num_blocks,
         max_num_batched_tokens=128,
         max_model_len=256,
         block_size=page,
@@ -401,7 +593,10 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
     scheduler.kv_cache_config = cache_config
     scheduler.kv_cache_manager = manager
     scheduler.connector = admission
-    planner = _forge_planner(device, 1, 256)
+    if gdn:
+        scheduler.has_mamba_layers = scheduler.need_mamba_block_aligned_split = True
+        scheduler.cache_config.mamba_cache_mode = "align"
+    planner = _forge_planner(device, 3 if gdn else 1, 256)
     score_scale = 0.0625 * 1.4426950408889634
     planner.rotary[:, :64].view(-1, 16, 4)[::2, :, :2] = score_scale
     planner.rotary[:, :64].view(-1, 16, 4)[1::2, :, 2:] = score_scale
@@ -410,8 +605,15 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
         "test-engine", planner, capacity_bytes=16_000, max_entries=2
     )
     connector.install_resident_decode(resident)
-    cache = torch.zeros(5, 4, page, 512, device=device, dtype=torch.bfloat16)
-    worker = ActiveKVConnector(config, {"layer": cache})
+    cache = torch.zeros(num_blocks, 4, page, 512, device=device, dtype=torch.bfloat16)
+    caches = {"layer": cache}
+    if gdn:
+        spec = cache_config.kv_cache_groups[1].kv_cache_spec
+        caches["gdn"] = [
+            torch.zeros((num_blocks, *shape), device=device, dtype=dtype)
+            for shape, dtype in zip(spec.shapes, spec.dtypes)
+        ]
+    worker = ActiveKVConnector(config, caches)
     key_anchor = torch.zeros(4, 256, device=device)
     key_anchor[:, 0] = 1
     key_anchor[:, 75] = -1
@@ -457,7 +659,24 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
         )
         scheduler.add_request(first)
         prefill = scheduler.schedule()
-        source, tail = prefill.scheduled_new_reqs[0].block_ids[0]
+        first_blocks = prefill.scheduled_new_reqs[0].block_ids
+        if gdn:
+            assert prefill.num_scheduled_tokens == {"first": page}
+            (source,) = first_blocks[0]
+            (checkpoint,) = first_blocks[1]
+            checkpoint_block = manager.block_pool.blocks[checkpoint]
+            assert checkpoint_block.ref_cnt == 2
+            assert admission._gdn.captured["first"].blocks[1] is checkpoint_block
+            for seed, state in enumerate(caches["gdn"], start=1):
+                state[checkpoint].fill_(seed)
+            scheduler.update_from_output(
+                prefill, ModelRunnerOutput(["first"], {"first": 0}, [[]])
+            )
+            prefill = scheduler.schedule()
+            assert prefill.num_scheduled_tokens == {"first": 1}
+            source, tail = manager.get_block_ids("first")[0]
+        else:
+            source, tail = first_blocks[0]
         slots = torch.tensor(
             [*range(source * page, (source + 1) * page), tail * page], device=device
         )
@@ -497,6 +716,8 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
         assert early_step.num_scheduled_tokens == {"early": 1}
         early_source, early_suffix = early_step.scheduled_new_reqs[0].block_ids[0]
         assert early_source == source
+        if gdn:
+            assert early_step.scheduled_new_reqs[0].block_ids[1][0] == checkpoint
         assert not early_step.kv_connector_metadata.histories
         assert block.ref_cnt == 2
         early_slot = torch.tensor([early_suffix * page], device=device)
@@ -562,66 +783,100 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
         assert "first" not in scheduler.requests
         assert block.ref_cnt == 0
         assert admission.history_store.reserved_bytes == 0
-        assert manager.reset_prefix_cache()
+        if gdn:
+            assert checkpoint_block.ref_cnt == int(not reject)
+            manager.block_pool.evict_blocks({source})
+        else:
+            assert manager.reset_prefix_cache()
         # The return must read the published history even after native reuse.
         cache[source].fill_(float("nan"))
-        scheduler.add_request(returning("return"))
+        resume_queries = 3 if gdn else 1
+        scheduler.add_request(
+            request("return", list(range(page + 1)) + [200, 201], block_size=page)
+            if gdn
+            else returning("return")
+        )
         resumed = scheduler.schedule()
         if reject:
             assert (
                 resident.resident_bytes == admission.history_store.resident_bytes == 0
             )
             assert not resumed.kv_connector_metadata.histories
-            assert resumed.num_scheduled_tokens == {"return": page + 1}
+            assert resumed.num_scheduled_tokens == {"return": page if gdn else page + 1}
             return
 
         assert (
             admission.history_store.resident_bytes == resident.resident_bytes == 12_424
         )
         assert resumed.kv_connector_metadata.histories == {"return": job.descriptor}
-        assert resumed.num_scheduled_tokens == {"return": 1}
+        assert resumed.num_scheduled_tokens == {"return": resume_queries}
         (suffix,) = resumed.scheduled_new_reqs[0].block_ids[0]
-        slot = torch.tensor([suffix * page], device=device)
-        meta = ForgeAiterMetadataBuilder.__new__(ForgeAiterMetadataBuilder).build(
-            0,
-            SimpleNamespace(
-                causal=True,
-                max_query_len=1,
-                num_reqs=1,
-                num_actual_tokens=1,
-                block_table_tensor=torch.tensor(
-                    [[suffix]], device=device, dtype=torch.int32
-                ),
-                slot_mapping=slot,
-                seq_lens_cpu_upper_bound=torch.tensor([page + 1]),
-                external_prefix_lengths=np.array([page]),
-            ),
-        )
-        query = torch.ones(1, 24, 256, device=device, dtype=cache.dtype)
+        if gdn:
+            read_state, write_state = resumed.scheduled_new_reqs[0].block_ids[1]
+            assert read_state == checkpoint and read_state != write_state
+            assert checkpoint_block.ref_cnt == 2
+            slot, metadata = _prepare_hybrid_return(
+                scheduler.vllm_config,
+                cache_config,
+                caches,
+                resumed.scheduled_new_reqs[0],
+                resume_queries,
+            )
+        else:
+            slot = torch.tensor([suffix * page], device=device)
+            metadata = {
+                "layer": ForgeAiterMetadataBuilder.__new__(
+                    ForgeAiterMetadataBuilder
+                ).build(
+                    0,
+                    SimpleNamespace(
+                        causal=True,
+                        max_query_len=1,
+                        num_reqs=1,
+                        num_actual_tokens=1,
+                        block_table_tensor=torch.tensor(
+                            [[suffix]], device=device, dtype=torch.int32
+                        ),
+                        slot_mapping=slot,
+                        seq_lens_cpu_upper_bound=torch.tensor([page + 1]),
+                        external_prefix_lengths=np.array([page]),
+                    ),
+                )
+            }
+        query = torch.ones(resume_queries, 24, 256, device=device, dtype=cache.dtype)
         query[..., 32] = 3
-        suffix_key = torch.zeros_like(keys[-1:])
+        suffix_key = torch.zeros_like(keys[-resume_queries:])
         suffix_value = torch.full_like(suffix_key, 7)
         output = torch.empty_like(query)
         with override_forward_context(
-            ForwardContext({"layer": layer}, {"layer": meta}, {"layer": slot})
+            ForwardContext({"layer": layer}, metadata, {"layer": slot})
         ):
             worker.pre_forward(resumed, request_ids=["return"])
             layer.impl.do_kv_cache_update(layer, suffix_key, suffix_value, cache, slot)
             layer.impl.forward(
-                layer, query, suffix_key, suffix_value, cache, meta, output
+                layer, query, suffix_key, suffix_value, cache, metadata["layer"], output
             )
             worker.finish_forward()
             worker.post_forward(set())
         dense_keys = torch.cat((keys[:page], suffix_key)).float()
         dense_values = torch.cat((values[:page], suffix_value)).float()
-        scores = torch.einsum("hqd,thd->hqt", query.view(4, 6, 256).float(), dense_keys)
-        expected = torch.einsum("hqt,thd->hqd", (scores / 16).softmax(-1), dense_values)
+        scores = torch.einsum(
+            "nhqd,thd->nhqt", query.view(-1, 4, 6, 256).float(), dense_keys
+        )
+        causal = torch.arange(page + resume_queries, device=device) > (
+            page + torch.arange(resume_queries, device=device)[:, None]
+        )
+        scores.masked_fill_(causal[:, None, None, :], -torch.inf)
+        expected = torch.einsum(
+            "nhqt,thd->nhqd", (scores / 16).softmax(-1), dense_values
+        )
         torch.testing.assert_close(
             output, expected.reshape_as(output).to(output.dtype), rtol=0.01, atol=0.01
         )
     finally:
         release.set()
         connector.shutdown()
+        admission.shutdown()
 
 
 @pytest.mark.parametrize("aiter", [False, True], ids=["triton", "aiter-unified"])

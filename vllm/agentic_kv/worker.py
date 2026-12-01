@@ -128,7 +128,7 @@ class ResidentDecode:
             context.cudagraph_runtime_mode != CUDAGraphMode.NONE
             or context.ubatch_slices is not None
             or not isinstance(metadata, dict)
-            or metadata.keys() != set(self.planner.layers)
+            or not metadata.keys() >= set(self.planner.layers)
         ):
             raise ValueError("resident decode requires eager Forge layers")
         prefixes = tuple(
@@ -138,7 +138,8 @@ class ResidentDecode:
         lengths: list[int] | None = None
         forge_requests = 0
         query_lengths: tuple[int, ...] | None = None
-        for layer in metadata.values():
+        for layer_name in self.planner.layers:
+            layer = metadata[layer_name]
             if (
                 not isinstance(layer, ForgeMetadata)
                 or not 0 < layer.num_forge_requests <= len(request_ids)

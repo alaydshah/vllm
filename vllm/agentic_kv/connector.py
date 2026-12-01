@@ -9,6 +9,7 @@ from math import lcm
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from vllm.agentic_kv.gdn import ResidentGDN
 from vllm.agentic_kv.history import (
     HistoryDescriptor,
     HistoryKey,
@@ -26,9 +27,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.v1.core.external_prefix_manager import (
     ExternalPrefixFullAttentionManager,
+    ExternalPrefixGDNManager,
     register_external_prefix_coverage,
     withdraw_external_prefix_coverage,
 )
+from vllm.v1.kv_cache_interface import KVCacheGroupRole
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -124,6 +127,16 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._awaiting_completion: set[str] = set()
         self._save_tokens = extra.get("resident_save_max_tokens", 0)
         self._save_bytes = extra.get("resident_save_candidate_bytes", 0)
+        self._gdn_capacity = extra.get("resident_gdn_max_checkpoints", 0)
+        groups = kv_cache_config.kv_cache_groups
+        self._gdn_groups = tuple(
+            i
+            for i, group in enumerate(groups)
+            if group.role == KVCacheGroupRole.EXTERNAL_PREFIX_GDN
+        )
+        attention_groups = [i for i in range(len(groups)) if i not in self._gdn_groups]
+        self._save_group = attention_groups[0] if len(attention_groups) == 1 else None
+        self._gdn: ResidentGDN | None = None
         if (
             type(self._save_tokens) is not int
             or type(self._save_bytes) is not int
@@ -132,13 +145,21 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             or self._save_tokens
             and (
                 not self._resident_decode_enabled
-                or len(kv_cache_config.kv_cache_groups) != 1
+                or self._save_group is None
                 or self._save_bytes > self.history_store.capacity_bytes
             )
         ):
             raise ValueError(
-                "async save requires one resident group and bounded capacity"
+                "async save requires one resident attention group and bounded capacity"
             )
+        if (
+            type(self._gdn_capacity) is not int
+            or self._gdn_capacity < 0
+            or bool(self._gdn_capacity) != bool(self._gdn_groups)
+            or self._gdn_capacity
+            and not self._save_tokens
+        ):
+            raise ValueError("hybrid async save requires a bounded GDN checkpoint pool")
         self._pending_save: SaveJob | None = None
         self._send_save = False
         self._save_caches: dict[str, torch.Tensor] | None = None
@@ -153,13 +174,27 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         if (
             not groups
             or any(
-                not isinstance(g, ExternalPrefixFullAttentionManager) for g in groups
+                not isinstance(
+                    g, (ExternalPrefixFullAttentionManager, ExternalPrefixGDNManager)
+                )
+                for g in groups
             )
             or kv_cache_manager.use_eagle
             or kv_cache_manager.coordinator.num_reprefillable_tokens
             or any(g.dcp_world_size != 1 or g.pcp_world_size != 1 for g in groups)
         ):
-            raise ValueError("Agentic KV requires configured full-attention groups")
+            raise ValueError("Agentic KV requires configured external prefix groups")
+        if self._gdn_groups:
+            if not kv_cache_manager.enable_caching:
+                raise ValueError("GDN checkpoints require native prefix caching")
+            pool = kv_cache_manager.block_pool
+            self._gdn = ResidentGDN(
+                pool,
+                self._gdn_groups,
+                self._gdn_capacity,
+                lcm(pool.hash_block_size, *(g.block_size for g in groups)),
+                min(self._save_tokens, kv_cache_manager.max_model_len - 1),
+            )
         super().bind_kv_cache_manager(kv_cache_manager)
 
     def get_num_new_matched_tokens(
@@ -198,6 +233,22 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if lease is None:
             return 0, False
+        gdn_blocks = None
+        if self._gdn is not None:
+            checkpoint = self._gdn.published.get(lease.history.entry_id)
+            key = lease.history.key
+            if (
+                checkpoint is None
+                or key is None
+                or checkpoint.tokens != key.prefix_tokens
+                or not checkpoint.matches(key.prefix_hash)
+            ):
+                # An unavailable checkpoint invalidates the pending admission.
+                withdraw_external_prefix_coverage(manager, req_id)
+                self._admissions.pop(req_id, None)
+                self.history_store.release(lease)
+                return 0, False
+            gdn_blocks = checkpoint.blocks
         if self._resident_decode_enabled and (
             request.resumable
             or request.num_prompt_tokens - lease.history.prefix_tokens
@@ -209,7 +260,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             return 0, False
         try:
             register_external_prefix_coverage(
-                manager, request, lease.history.prefix_tokens
+                manager, request, lease.history.prefix_tokens, gdn_blocks=gdn_blocks
             )
         except Exception:
             if req_id not in self._admissions:
@@ -234,6 +285,20 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> AgenticKVMetadata:
+        if self._gdn is not None:
+            preempted = scheduler_output.preempted_req_ids or set()
+            for req_id in preempted:
+                self._gdn.discard(req_id)
+            blocks = scheduler_output.kv_connector_block_state
+            if blocks is not None:
+                for req_id, offers in blocks.boundary_state_offloads.items():
+                    if (
+                        req_id in blocks.req_ids
+                        and req_id not in self._admissions
+                        and req_id not in preempted
+                        and req_id not in scheduler_output.finished_req_ids
+                    ):
+                        self._gdn.capture(req_id, offers)
         histories = {}
         for req in scheduler_output.scheduled_new_reqs:
             state = self._admissions.get(req.req_id)
@@ -258,7 +323,10 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[bool, dict[str, Any] | None]:
         state = self._admissions.get(request.request_id)
         if state is None:
-            return self._queue_save(request, block_ids), None
+            queued = self._queue_save(request, block_ids)
+            if not queued and self._gdn is not None:
+                self._gdn.discard(request.request_id)
+            return queued, None
         if not state.submitted:
             self.history_store.release(state.lease)
             del self._admissions[request.request_id]
@@ -270,7 +338,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: "Request", block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
         return self.request_finished(
-            request, block_ids[0] if len(block_ids) == 1 else []
+            request, block_ids[self._save_group] if self._save_group is not None else []
         )
 
     def _queue_save(self, request: "Request", block_ids: list[int]) -> bool:
@@ -292,7 +360,10 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             return False
         manager = self._kv_cache_manager
         assert manager is not None
-        page = self._kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        assert self._save_group is not None
+        page = self._kv_cache_config.kv_cache_groups[
+            self._save_group
+        ].kv_cache_spec.block_size
         hash_size = manager.block_pool.hash_block_size
         alignment = lcm(page, hash_size)
         computed = request.num_computed_tokens - request.num_in_flight_tokens
@@ -310,6 +381,13 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if prefix <= 0:
             return False
+        if self._gdn is not None:
+            checkpoint = self._gdn.captured.get(request.request_id)
+            if checkpoint is None or checkpoint.tokens > prefix:
+                return False
+            prefix = checkpoint.tokens
+            if not checkpoint.matches(request.block_hashes[prefix // hash_size - 1]):
+                return False
         source = tuple(block_ids[: prefix // page])
         if manager.block_pool.null_block.block_id in source:
             return False
@@ -360,7 +438,11 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                     ):
                         raise ValueError("ready save does not match its native hold")
                     self.history_store.publish(job_id, history)
+                    if self._gdn is not None:
+                        self._gdn.publish(save.request_id, job_id)
                     continue
+                if self._gdn is not None:
+                    raise ValueError("hybrid readiness requires a native checkpoint")
                 if not self.history_store.reserve(job_id, num_bytes):
                     raise ValueError("ready history exceeds scheduler capacity")
                 try:
@@ -371,6 +453,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         for req_id in finished_sending:
             if save is not None and req_id == save.request_id:
                 self.history_store.abort(save.descriptor.entry_id)
+                if self._gdn is not None:
+                    self._gdn.discard(req_id)
                 self._pending_save = None
                 continue
             if req_id not in self._awaiting_completion:
@@ -408,7 +492,9 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]) -> None:
         if self._save_tokens:
-            self._save_caches = dict(kv_caches)
+            assert self._save_group is not None
+            group = self._kv_cache_config.kv_cache_groups[self._save_group]
+            self._save_caches = {name: kv_caches[name] for name in group.layer_names}
 
     def install_async_save(self, codec: "SaveCodec") -> None:
         if (
@@ -422,7 +508,10 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "async save requires configured native caches and a reader"
             )
-        page = self._kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        assert self._save_group is not None
+        page = self._kv_cache_config.kv_cache_groups[
+            self._save_group
+        ].kv_cache_spec.block_size
         self._saver = AsyncSave(self._resident_decode, codec, self._save_caches, page)
 
     def register_resident_history(
@@ -434,7 +523,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         worker = self._resident_decode
         if worker is None:
             raise RuntimeError("resident decode catalog is not installed")
-        if self._saver is not None:
+        if self._saver is not None or self._gdn_capacity:
             return False
         if any(
             group.kv_cache_spec.block_size != descriptor.block_size
@@ -507,6 +596,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     def shutdown(self) -> None:
         if self._saver is not None:
             self._saver.close()
+        if self._gdn is not None:
+            self._gdn.close()
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
