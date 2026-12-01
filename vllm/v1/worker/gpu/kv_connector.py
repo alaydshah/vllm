@@ -72,6 +72,8 @@ class ActiveKVConnector(KVConnector):
         self.kv_connector.handle_preemptions(kv_connector_metadata)
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
         self._pending_load_kwargs = kwargs
+        if (request_ids := kwargs.get("request_ids")) is not None:
+            self.kv_connector.prepare_model_forward(request_ids)
 
         if scheduler_output.has_sync_kv_loads:
             # Sync loads need to run before this step's forward.

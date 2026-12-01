@@ -52,6 +52,7 @@ def test_native_metadata_rejects_prefill_and_preserves_page_table():
         num_actual_tokens=2,
         block_table_tensor=torch.zeros(2, 3, dtype=torch.int32),
         slot_mapping=torch.zeros(2, dtype=torch.int64),
+        seq_lens_cpu_upper_bound=torch.ones(2, dtype=torch.int32),
     )
     metadata = builder.build(0, common)
     assert metadata.block_table is common.block_table_tensor

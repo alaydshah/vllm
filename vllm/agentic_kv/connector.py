@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Admission-side connector for ready compressed histories.
+"""Connector for ready compressed histories.
 
-No compression, device work or readiness waits run in lookup. Scheduler-side
-histories must contain descriptors, not GPU storage. Worker publication and the
-compressed attention reader are not installed yet: worker construction fails
-closed so selecting this connector cannot silently enable incomplete serving.
+Scheduler-side lookup uses CPU descriptors. The experimental worker handoff
+accepts one explicitly installed, prebuilt decode shape.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from vllm.agentic_kv.history import HistoryDescriptor, HistoryLease
@@ -27,6 +25,7 @@ from vllm.v1.core.external_prefix_manager import (
 )
 
 if TYPE_CHECKING:
+    from vllm.agentic_kv.worker import ResidentDecode
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -38,6 +37,7 @@ if TYPE_CHECKING:
 @dataclass
 class AgenticKVMetadata(KVConnectorMetadata):
     histories: dict[str, HistoryDescriptor]
+    continuing_histories: dict[str, HistoryDescriptor] = field(default_factory=dict)
 
     def get_external_prefix_lengths(self) -> dict[str, int]:
         return {
@@ -62,8 +62,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         kv_cache_config: "KVCacheConfig",
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
-        if role == KVConnectorRole.WORKER:
-            raise NotImplementedError("Agentic KV worker reader is not installed")
+        self._resident_decode: ResidentDecode | None = None
         if not vllm_config.use_v2_model_runner or vllm_config.speculative_config:
             raise ValueError("Agentic KV requires v2 runner without speculation")
         parallel = vllm_config.parallel_config
@@ -78,6 +77,10 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             raise ValueError("Agentic KV currently requires single-worker execution")
         extra = self._kv_transfer_config.kv_connector_extra_config
+        if role == KVConnectorRole.WORKER and (
+            extra.get("experimental_resident_decode") is not True
+        ):
+            raise NotImplementedError("Agentic KV worker reader is not installed")
         self.namespace = extra["history_namespace"]
         if not isinstance(self.namespace, str) or not self.namespace:
             raise ValueError(
@@ -180,7 +183,12 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                     state.lease.history
                 )
                 state.submitted = True
-        return AgenticKVMetadata(histories)
+        continuing = {}
+        for req_id in scheduler_output.num_scheduled_tokens.keys() - histories.keys():
+            state = self._admissions.get(req_id)
+            if state is not None and state.submitted and state.use_external:
+                continuing[req_id] = HistoryDescriptor.from_history(state.lease.history)
+        return AgenticKVMetadata(histories, continuing)
 
     def request_finished(
         self, request: "Request", block_ids: list[int]
@@ -207,14 +215,51 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             self.history_store.release(self._admissions.pop(req_id).lease)
             self._awaiting_completion.remove(req_id)
 
+    def install_resident_decode(self, worker: "ResidentDecode") -> None:
+        """Install an explicitly prepared worker fixture before admission."""
+        if self.role != KVConnectorRole.WORKER or self._resident_decode is not None:
+            raise ValueError("resident decode requires an unbound worker connector")
+        if worker.descriptor.key.namespace != self.namespace:
+            raise ValueError("resident history namespace does not match this worker")
+        self._resident_decode = worker
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        if not isinstance(connector_metadata, AgenticKVMetadata):
+            raise TypeError("Agentic KV requires its own connector metadata")
+        worker = self._resident_decode
+        if connector_metadata.histories or connector_metadata.continuing_histories:
+            if worker is None:
+                raise RuntimeError("resident decode fixture is not installed")
+            worker.track_admissions(connector_metadata.histories)
+        super().bind_connector_metadata(connector_metadata)
+
+    def prepare_model_forward(self, request_ids: list[str]) -> None:
+        metadata = self._get_connector_metadata()
+        assert isinstance(metadata, AgenticKVMetadata)
+        if self._resident_decode is not None:
+            self._resident_decode.prepare(
+                request_ids, metadata.histories | metadata.continuing_histories
+            )
+
+    def finish_forward(self) -> None:
+        if self._resident_decode is not None:
+            self._resident_decode.finish_forward()
+
+    def get_finished(
+        self, finished_req_ids: set[str]
+    ) -> tuple[set[str] | None, set[str] | None]:
+        if self._resident_decode is None:
+            return None, None
+        return self._resident_decode.get_finished(finished_req_ids) or None, None
+
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
-        raise NotImplementedError("Agentic KV worker reader is not installed")
+        pass
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        raise NotImplementedError("Agentic KV worker reader is not installed")
+        pass
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs: Any) -> None:
-        raise NotImplementedError("Agentic KV asynchronous save is not installed")
+        pass
 
     def wait_for_save(self) -> None:
-        raise NotImplementedError("Agentic KV asynchronous save is not installed")
+        pass

@@ -300,6 +300,10 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def prepare_model_forward(self, request_ids: list[str]) -> None:
+        """Bind optional resident inputs in final model batch order."""
+        return
+
     # TODO(NickLucche): group model-runner lifecycle hooks in the interface.
     def finish_forward(self) -> None:
         """Notify the connector that the model no longer reads this step's KV."""

@@ -36,6 +36,7 @@ class ForgeMetadata:
     num_actual_tokens: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    seq_lens_cpu: torch.Tensor | None = None
 
 
 class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata]):
@@ -66,8 +67,14 @@ class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata]):
         ):
             raise NotImplementedError("Forge backend currently supports decode only")
         return ForgeMetadata(
-            common.num_actual_tokens, common.block_table_tensor, common.slot_mapping
+            common.num_actual_tokens,
+            common.block_table_tensor,
+            common.slot_mapping,
+            common.seq_lens_cpu_upper_bound,
         )
+
+
+FORGE_DECODE_BINDINGS = "agentic_kv_forge_decode_bindings"
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,17 @@ class ForgeAttentionImpl(TritonAttentionImpl):
         if attn_metadata is None:
             return output.fill_(0)
         binding = self.binding
+        if binding is None:
+            from vllm.forward_context import (
+                get_forward_context,
+                is_forward_context_available,
+            )
+
+            if is_forward_context_available():
+                bindings = get_forward_context().additional_kwargs.get(
+                    FORGE_DECODE_BINDINGS, {}
+                )
+                binding = bindings.get(layer.layer_name)
         if binding is None:
             raise RuntimeError("Forge worker must bind a validated decode payload")
         if (
