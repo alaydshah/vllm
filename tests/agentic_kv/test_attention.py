@@ -42,7 +42,7 @@ def test_workspace_reserves_scores_only_when_collection_is_enabled():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native backend imports")
-def test_external_metadata_rejects_prefill_and_preserves_page_table():
+def test_external_metadata_rejects_compressed_prefill_and_preserves_page_table():
     from vllm.agentic_kv.attention.backend import ForgeMetadataBuilder
 
     builder = ForgeMetadataBuilder.__new__(ForgeMetadataBuilder)
@@ -61,9 +61,14 @@ def test_external_metadata_rejects_prefill_and_preserves_page_table():
     assert metadata.slot_mapping is common.slot_mapping
     assert metadata.external_prefix_lengths == (16, 0)
     common.max_query_len = 2
-    with pytest.raises(NotImplementedError, match="single-query decode"):
+    common.num_actual_tokens = 3
+    common.query_start_loc_cpu = torch.tensor([0, 2, 3])
+    with pytest.raises(NotImplementedError, match="leading single-query"):
         builder.build(0, common)
-    common.max_query_len = 1
+    common.query_start_loc_cpu = torch.tensor([0, 1, 3])
+    common.external_prefix_lengths = np.array([0, 16])
+    with pytest.raises(NotImplementedError, match="leading single-query"):
+        builder.build(0, common)
     with pytest.raises(NotImplementedError, match="cascade attention"):
         builder.build(16, common)
 

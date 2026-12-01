@@ -40,7 +40,7 @@ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 def setup():
     init_none_hash(sha256)
 
-    def create(num_blocks=12, *, forge=False, block_size=16):
+    def create(num_blocks=12, *, forge=False, block_size=16, max_num_seqs=1):
         heads, size, dtype = (
             (4, 256, torch.bfloat16) if forge else (1, 1, torch.float32)
         )
@@ -76,7 +76,7 @@ def setup():
             speculative_config=None,
             parallel_config=ParallelConfig(),
             scheduler_config=SimpleNamespace(
-                disable_hybrid_kv_cache_manager=False, max_num_seqs=1
+                disable_hybrid_kv_cache_manager=False, max_num_seqs=max_num_seqs
             ),
             model_config=SimpleNamespace(max_model_len=256),
             max_concurrent_batches=2,
@@ -347,16 +347,17 @@ def _forge_planner(device, max_batch, max_seq_len):
 
 
 @pytest.mark.parametrize("aiter", [False, True], ids=["triton", "aiter-unified"])
-def test_native_resident_decode_and_cancelled_reader_completion(
+def test_native_dense_prefill_with_resident_decode_and_cancellation(
     setup, monkeypatch, aiter
 ):
-    """A worker-ready history serves growing native decode and survives cancellation."""
+    """A returning decode runs alongside dense prefill in a native batch."""
     device = _forge_device()
     from tests.v1.core.utils import create_scheduler
     from vllm.agentic_kv.attention.backend import (
         register_forge_backend,
     )
     from vllm.agentic_kv.worker import ResidentDecode
+    from vllm.config import CUDAGraphMode
     from vllm.distributed.kv_transfer import kv_transfer_state
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.model_executor.layers.attention.attention import (
@@ -365,8 +366,11 @@ def test_native_resident_decode_and_cancelled_reader_completion(
     )
     from vllm.v1.attention.backends import registry
     from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
     from vllm.v1.worker.gpu.states import RequestState
 
     monkeypatch.setattr(registry, "_ATTN_OVERRIDES", {})
@@ -378,14 +382,16 @@ def test_native_resident_decode_and_cancelled_reader_completion(
     backend = registry.AttentionBackendEnum.CUSTOM.get_class()
     page = backend.get_preferred_block_size(16)
 
-    admission, manager, config, cache_config = setup(3, forge=True, block_size=page)
+    admission, manager, config, cache_config = setup(
+        3, forge=True, block_size=page, max_num_seqs=2
+    )
     connector = KVConnectorFactory.create_connector(
         config, KVConnectorRole.WORKER, cache_config
     )
     assert isinstance(connector, AgenticKVConnector)
     monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", connector)
     scheduler = create_scheduler(
-        max_num_seqs=1,
+        max_num_seqs=2,
         num_blocks=3,
         max_num_batched_tokens=128,
         max_model_len=256,
@@ -405,7 +411,7 @@ def test_native_resident_decode_and_cancelled_reader_completion(
     )
     resident = ResidentDecode(
         "test-engine",
-        _forge_planner(device, 1, 256),
+        _forge_planner(device, 2, 256),
         capacity_bytes=16_000,
         max_entries=2,
     )
@@ -442,10 +448,35 @@ def test_native_resident_decode_and_cancelled_reader_completion(
     assert scheduled.has_sync_kv_loads
     (native_block,) = scheduled.scheduled_new_reqs[0].block_ids[0]
     runner = GPUModelRunner.__new__(GPUModelRunner)
-    runner.req_states = RequestState(1, 256, 8, 0, 256, device)
-    runner.block_tables = BlockTables([page], 1, 8, [2], device, [page])
-    runner.attn_groups = [[SimpleNamespace(backend=backend)]]
+    runner.device = device
+    runner.decode_query_len = 1
+    runner.max_num_reqs = 2
+    runner.req_states = RequestState(2, 256, 8, 0, 256, device)
+    runner.block_tables = BlockTables([page], 2, 8, [2], device, [page])
+    runner.input_buffers = InputBuffers(2, 8, device)
+    runner.fast_prefill = runner.statistics_sampler = None
+    runner.model_config = config.model_config
+    config.model_config.rswa_window = None
+    config.model_config.get_num_attention_heads = lambda _: 24
+    config.model_config.get_num_kv_heads = lambda _: 4
+    config.model_config.get_head_size = lambda: 256
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}
+    )
+    builder = backend.get_builder_cls()(
+        cache_config.kv_cache_groups[0].kv_cache_spec, ["layer"], config, device
+    )
+    runner.attn_groups = [
+        [
+            SimpleNamespace(
+                backend=backend,
+                get_metadata_builder=lambda _: builder,
+                layer_names=["layer"],
+            )
+        ]
+    ]
     runner.model_state = Mock()
+    runner.model_state.num_new_sampled_tokens_per_step = 1
     runner.lora_state = Mock()
     runner.adaptive_verification = runner.pooling_runner = runner.pp_handler = None
     runner.encoder_cache = runner.prompt_logprobs_worker = runner.sampler = None
@@ -459,9 +490,8 @@ def test_native_resident_decode_and_cancelled_reader_completion(
         _k_scale=torch.ones((), device=device),
         _v_scale=torch.ones((), device=device),
     )
-    builder_cls = backend.get_builder_cls()
-    builder = builder_cls.__new__(builder_cls)
-    query = torch.zeros(1, 24, 256, device=device, dtype=torch.bfloat16)
+    default_state = DefaultModelState.__new__(DefaultModelState)
+    default_state.supports_mm_inputs = False
     key = torch.arange(1024, device=device, dtype=torch.bfloat16).view(1, 4, 256)
     completion = torch.cuda.Event()
 
@@ -476,36 +506,30 @@ def test_native_resident_decode_and_cancelled_reader_completion(
 
     controlled = ControlledCompletion()
 
-    def enqueue(step, position, value_for_token, hold_completion=False):
+    def enqueue(step, position, expected_slots, values, hold_completion=False):
         runner.block_tables.apply_staged_writes()
-        (table,), (slots,) = runner.prepare_attn(
-            SimpleNamespace(
-                idx_mapping=torch.tensor([0], dtype=torch.int32, device=device),
-                num_reqs_after_padding=1,
-                query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=device),
-                positions=torch.tensor([position], dtype=torch.int64, device=device),
-                num_tokens_after_padding=1,
-            )
+        count = len(values)
+        batch_state, _ = runner.gather_batch_req_state(step, dummy_run=False)
+        batch = runner.prepare_inputs(
+            step, batch_state, BatchExecutionDescriptor(CUDAGraphMode.NONE, count, None)
         )
-        assert slots.item() == native_block * page + position - page
-        meta = builder.build(
-            0,
-            SimpleNamespace(
-                causal=True,
-                max_query_len=1,
-                num_reqs=1,
-                num_actual_tokens=1,
-                block_table_tensor=table,
-                slot_mapping=slots,
-                seq_lens_cpu_upper_bound=torch.tensor([position + 1]),
-                external_prefix_lengths=runner.req_states.external_prefix_lengths_np[
-                    [0]
-                ],
-            ),
+        tables, mappings = runner.prepare_attn(batch)
+        slots = mappings[0]
+        assert slots.tolist() == expected_slots
+        metadata = default_state.prepare_attn(
+            batch,
+            CUDAGraphMode.NONE,
+            tables,
+            mappings,
+            runner.attn_groups,
+            cache_config,
         )
-        context = ForwardContext({"layer": layer}, {"layer": meta}, {"layer": slots})
+        context = ForwardContext({"layer": layer}, metadata, {"layer": slots})
+        query = torch.zeros(count, 24, 256, device=device, dtype=kv.dtype)
+        keys = key.expand(count, -1, -1).contiguous()
         output = torch.empty_like(query)
-        value = torch.full_like(key, value_for_token)
+        value = torch.tensor(values, device=device, dtype=kv.dtype).view(count, 1, 1)
+        value = value.expand_as(keys).contiguous()
         with override_forward_context(context):
             if position == page:
                 # A missing or wrong descriptor must not reinterpret the page table.
@@ -514,10 +538,10 @@ def test_native_resident_decode_and_cancelled_reader_completion(
                 )
                 with pytest.raises(ValueError, match="native prefix lengths"):
                     resident.prepare(["A"], {"A": wrong})
-            worker.pre_forward(step, request_ids=["A"])
-            dep = unified_kv_cache_update(key, value, "layer")
+            worker.pre_forward(step, request_ids=batch.req_ids)
+            dep = unified_kv_cache_update(keys, value, "layer")
             unified_attention_with_output(
-                query, key, value, output, "layer", kv_cache_dummy_dep=dep
+                query, keys, value, output, "layer", kv_cache_dummy_dep=dep
             )
             # Force a pending observation while retaining the real GPU event.
             with monkeypatch.context() as patch:
@@ -526,20 +550,40 @@ def test_native_resident_decode_and_cancelled_reader_completion(
                 worker.finish_forward()
             reply = worker.post_forward(set())
         assert reply.finished_sending is None
-        return output, reply
+        return output, reply, batch
 
-    first, reply = enqueue(scheduled, page, page + 2)
+    first, reply, batch = enqueue(scheduled, page, [native_block * page], [page + 2])
+    runner.postprocess_sampled(
+        batch.idx_mapping,
+        torch.tensor([[page + 1]], device=device, dtype=torch.int32),
+        torch.ones(1, device=device, dtype=torch.int32),
+        torch.zeros(1, device=device, dtype=torch.int32),
+        batch.query_start_loc,
+    )
     scheduler.update_from_output(
         scheduled,
         ModelRunnerOutput(["A"], {"A": 0}, [[page + 1]], kv_connector_output=reply),
     )
+    scheduler.add_request(request("B", [201, 202, 203], block_size=page))
     second_step = scheduler.schedule()
-    assert second_step.num_scheduled_tokens == {"A": 1}
+    assert second_step.num_scheduled_tokens == {"A": 1, "B": 3}
     assert second_step.kv_connector_metadata.continuing_histories == {"A": descriptor}
+    (dense_block,) = second_step.scheduled_new_reqs[0].block_ids[0]
+    assert dense_block != native_block
+    runner.add_requests(second_step)
     runner.update_requests(second_step)
-    assert runner.req_states.num_computed_tokens_np[0] == page + 1
-    second, _ = enqueue(second_step, page + 1, page + 4, hold_completion=True)
-    scheduler.finish_requests(["A"], RequestStatus.FINISHED_ABORTED)
+    a_slot = runner.req_states.req_id_to_index["A"]
+    assert runner.req_states.num_computed_tokens_np[a_slot] == page + 1
+    second, _, mixed = enqueue(
+        second_step,
+        page + 1,
+        [native_block * page + 1, *range(dense_block * page, dense_block * page + 3)],
+        [page + 4, 2, 4, 6],
+        hold_completion=True,
+    )
+    assert mixed.req_ids == ["A", "B"]
+    assert mixed.query_start_loc_np.tolist() == [0, 1, 4]
+    scheduler.finish_requests(["A", "B"], RequestStatus.FINISHED_ABORTED)
     finished = scheduler.schedule()
     runner.finish_requests(finished)
     with override_forward_context(ForwardContext({}, {}, {})):
@@ -555,8 +599,9 @@ def test_native_resident_decode_and_cancelled_reader_completion(
     assert "A" not in scheduler.requests
     assert admission.history_store.evict("fixed") is not None
     assert not scheduler.has_requests()
-    torch.testing.assert_close(first, torch.full_like(query, 2), rtol=0, atol=0)
-    torch.testing.assert_close(second, torch.full_like(query, 3), rtol=0, atol=0)
+    torch.testing.assert_close(first, torch.full_like(first, 2), rtol=0, atol=0)
+    expected = torch.tensor([3, 2, 3, 4], device=device, dtype=kv.dtype).view(4, 1, 1)
+    torch.testing.assert_close(second, expected.expand_as(second), rtol=0, atol=0)
     torch.testing.assert_close(kv[native_block, :, 1, :256], key[0], rtol=0, atol=0)
     assert bool((kv[native_block, :, 1, 256:] == page + 4).all())
 

@@ -130,26 +130,33 @@ class ResidentDecode:
             for req_id in request_ids
         )
         lengths: list[int] | None = None
+        decode_tokens = 0
         for layer in metadata.values():
             if (
                 not isinstance(layer, ForgeMetadata)
-                or layer.num_actual_tokens != len(request_ids)
+                or not 0 < layer.num_decode_tokens <= len(request_ids)
+                or layer.block_table.shape[0] != layer.num_decode_tokens
                 or layer.seq_lens_cpu is None
                 or layer.seq_lens_cpu.device.type != "cpu"
                 or layer.seq_lens_cpu.shape != (len(request_ids),)
             ):
                 raise ValueError("invalid native metadata for resident decode")
-            if layer.external_prefix_lengths != prefixes:
+            if layer.external_prefix_lengths != prefixes or any(
+                prefixes[layer.num_decode_tokens :]
+            ):
                 raise ValueError(
                     "resident histories do not match native prefix lengths"
                 )
             this_layer = layer.seq_lens_cpu.tolist()
-            if lengths is not None and lengths != this_layer:
-                raise ValueError("native attention layers disagree on sequence lengths")
+            if lengths is not None and (
+                lengths != this_layer or decode_tokens != layer.num_decode_tokens
+            ):
+                raise ValueError("native attention layers disagree on batch geometry")
             lengths = this_layer
+            decode_tokens = layer.num_decode_tokens
         assert lengths is not None
         ordered: list[Mapping[str, ForgeHistoryLayer] | None] = []
-        for req_id in request_ids:
+        for req_id in request_ids[:decode_tokens]:
             descriptor = histories.get(req_id)
             if descriptor is None:
                 ordered.append(None)
@@ -163,7 +170,7 @@ class ResidentDecode:
                 raise ValueError("native request does not hold the resident history")
             ordered.append(self._resolve(descriptor))
         context.additional_kwargs[FORGE_DECODE_BINDINGS] = self.planner.build(
-            lengths, ordered
+            lengths[:decode_tokens], ordered
         )
         self._active = tuple(histories)
 
