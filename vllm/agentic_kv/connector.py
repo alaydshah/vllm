@@ -5,9 +5,17 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from math import lcm
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
-from vllm.agentic_kv.history import HistoryDescriptor, HistoryLease, SavedHistory
+from vllm.agentic_kv.history import (
+    HistoryDescriptor,
+    HistoryKey,
+    HistoryLease,
+    SavedHistory,
+)
+from vllm.agentic_kv.save import AsyncSave, SaveJob
 from vllm.agentic_kv.store import HistoryStore
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -21,11 +29,13 @@ from vllm.v1.core.external_prefix_manager import (
     register_external_prefix_coverage,
     withdraw_external_prefix_coverage,
 )
+from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     import torch
 
     from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
+    from vllm.agentic_kv.save import SaveCodec
     from vllm.agentic_kv.worker import ResidentDecode
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -39,6 +49,7 @@ if TYPE_CHECKING:
 class AgenticKVMetadata(KVConnectorMetadata):
     histories: dict[str, HistoryDescriptor]
     continuing_histories: dict[str, HistoryDescriptor] = field(default_factory=dict)
+    save_job: SaveJob | None = None
 
     def get_external_prefix_lengths(self) -> dict[str, int]:
         return {
@@ -111,6 +122,27 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self._admissions: dict[str, _Admission] = {}
         self._awaiting_completion: set[str] = set()
+        self._save_tokens = extra.get("resident_save_max_tokens", 0)
+        self._save_bytes = extra.get("resident_save_candidate_bytes", 0)
+        if (
+            type(self._save_tokens) is not int
+            or type(self._save_bytes) is not int
+            or min(self._save_tokens, self._save_bytes) < 0
+            or bool(self._save_tokens) != bool(self._save_bytes)
+            or self._save_tokens
+            and (
+                not self._resident_decode_enabled
+                or len(kv_cache_config.kv_cache_groups) != 1
+                or self._save_bytes > self.history_store.capacity_bytes
+            )
+        ):
+            raise ValueError(
+                "async save requires one resident group and bounded capacity"
+            )
+        self._pending_save: SaveJob | None = None
+        self._send_save = False
+        self._save_caches: dict[str, torch.Tensor] | None = None
+        self._saver: AsyncSave | None = None
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -217,14 +249,16 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             state = self._admissions.get(req_id)
             if state is not None and state.submitted and state.use_external:
                 continuing[req_id] = HistoryDescriptor.from_history(state.lease.history)
-        return AgenticKVMetadata(histories, continuing)
+        save_job = self._pending_save if self._send_save else None
+        self._send_save = False
+        return AgenticKVMetadata(histories, continuing, save_job)
 
     def request_finished(
         self, request: "Request", block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
         state = self._admissions.get(request.request_id)
         if state is None:
-            return False, None
+            return self._queue_save(request, block_ids), None
         if not state.submitted:
             self.history_store.release(state.lease)
             del self._admissions[request.request_id]
@@ -235,9 +269,73 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(
         self, request: "Request", block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
-        return self.request_finished(request, [])
+        return self.request_finished(
+            request, block_ids[0] if len(block_ids) == 1 else []
+        )
+
+    def _queue_save(self, request: "Request", block_ids: list[int]) -> bool:
+        if (
+            not self._save_tokens
+            or self._pending_save is not None
+            or not block_ids
+            or request.status
+            not in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+            )
+            or request.resumable
+            or request.sampling_params is None
+            or request.mm_features
+            or request.prompt_embeds is not None
+            or request.lora_request is not None
+        ):
+            return False
+        manager = self._kv_cache_manager
+        assert manager is not None
+        page = self._kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        hash_size = manager.block_pool.hash_block_size
+        alignment = lcm(page, hash_size)
+        computed = request.num_computed_tokens - request.num_in_flight_tokens
+        prefix = (
+            min(
+                self._save_tokens,
+                computed,
+                request.num_tokens,
+                manager.max_model_len - 1,
+                len(block_ids) * page,
+                len(request.block_hashes) * hash_size,
+            )
+            // alignment
+            * alignment
+        )
+        if prefix <= 0:
+            return False
+        source = tuple(block_ids[: prefix // page])
+        if manager.block_pool.null_block.block_id in source:
+            return False
+        entry_id = uuid4().hex
+        descriptor = HistoryDescriptor(
+            entry_id,
+            entry_id,
+            page,
+            HistoryKey(
+                self.namespace,
+                hash_size,
+                prefix,
+                request.block_hashes[prefix // hash_size - 1],
+            ),
+        )
+        if not self.history_store.reserve(entry_id, self._save_bytes):
+            return False
+        self._pending_save = SaveJob(
+            request.request_id, descriptor, source, self._save_bytes
+        )
+        self._send_save = True
+        return True
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
+        save = self._pending_save
+        finished_sending = connector_output.finished_sending or ()
         worker_meta = connector_output.kv_connector_worker_meta
         if worker_meta is not None:
             if not isinstance(worker_meta, AgenticKVReady):
@@ -255,6 +353,14 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                     key=descriptor.key,
                 )
                 job_id = history.entry_id
+                if save is not None and job_id == save.descriptor.entry_id:
+                    if (
+                        descriptor != save.descriptor
+                        or save.request_id not in finished_sending
+                    ):
+                        raise ValueError("ready save does not match its native hold")
+                    self.history_store.publish(job_id, history)
+                    continue
                 if not self.history_store.reserve(job_id, num_bytes):
                     raise ValueError("ready history exceeds scheduler capacity")
                 try:
@@ -262,7 +368,11 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                 except Exception:
                     self.history_store.abort(job_id)
                     raise
-        for req_id in connector_output.finished_sending or ():
+        for req_id in finished_sending:
+            if save is not None and req_id == save.request_id:
+                self.history_store.abort(save.descriptor.entry_id)
+                self._pending_save = None
+                continue
             if req_id not in self._awaiting_completion:
                 raise ValueError("unexpected history reader completion")
             self.history_store.release(self._admissions.pop(req_id).lease)
@@ -296,6 +406,25 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
         self._resident_decode = worker
 
+    def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]) -> None:
+        if self._save_tokens:
+            self._save_caches = dict(kv_caches)
+
+    def install_async_save(self, codec: "SaveCodec") -> None:
+        if (
+            self.role != KVConnectorRole.WORKER
+            or not self._save_tokens
+            or self._saver is not None
+            or self._resident_decode is None
+            or self._save_caches is None
+            or self._ready_histories
+        ):
+            raise ValueError(
+                "async save requires configured native caches and a reader"
+            )
+        page = self._kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        self._saver = AsyncSave(self._resident_decode, codec, self._save_caches, page)
+
     def register_resident_history(
         self,
         descriptor: HistoryDescriptor,
@@ -305,6 +434,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         worker = self._resident_decode
         if worker is None:
             raise RuntimeError("resident decode catalog is not installed")
+        if self._saver is not None:
+            return False
         if any(
             group.kv_cache_spec.block_size != descriptor.block_size
             for group in self._kv_cache_config.kv_cache_groups
@@ -348,12 +479,34 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
-        if self._resident_decode is None:
-            return None, None
-        return self._resident_decode.get_finished(finished_req_ids) or None, None
+        finished = (
+            self._resident_decode.get_finished(finished_req_ids)
+            if self._resident_decode is not None
+            else set()
+        )
+        # The native worker invokes this after the model forward (or on an idle
+        # step). Keep save submission out of the before-forward load hooks.
+        if self._save_tokens and self.has_connector_metadata():
+            metadata = self._get_connector_metadata()
+            assert isinstance(metadata, AgenticKVMetadata)
+            if (job := metadata.save_job) is not None:
+                if job.request_id not in finished_req_ids:
+                    raise ValueError("save ticket lacks a native finished request")
+                if self._saver is None or not self._saver.submit(job):
+                    finished.add(job.request_id)
+        if self._saver is not None and (result := self._saver.poll()) is not None:
+            job, num_bytes = result
+            if num_bytes is not None:
+                self._ready_histories.append((job.descriptor, num_bytes))
+            finished.add(job.request_id)
+        return finished or None, None
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
         pass
+
+    def shutdown(self) -> None:
+        if self._saver is not None:
+            self._saver.close()
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
@@ -362,4 +515,5 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def wait_for_save(self) -> None:
+        # Native delayed free protects source pages through finished_sending.
         pass

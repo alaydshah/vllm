@@ -55,6 +55,7 @@ class ResidentDecode:
         descriptor: HistoryDescriptor,
         layers: Mapping[str, ForgeHistoryLayer],
         ready: torch.cuda.Event,
+        reserved_bytes: int | None = None,
     ) -> int | None:
         """Make immutable packed payloads readable after their producer event."""
         if descriptor.key.namespace != self.namespace:
@@ -81,14 +82,19 @@ class ResidentDecode:
                 storage = tensor.untyped_storage()
                 storages[storage.data_ptr()] = storage.nbytes()
         num_bytes = sum(storages.values())
-        if (
-            len(self._catalog) >= self.max_entries
-            or self.resident_bytes + num_bytes > self.capacity_bytes
+        if not self.can_register(num_bytes) or (
+            reserved_bytes is not None and num_bytes > reserved_bytes
         ):
             return None
         self._catalog[descriptor.entry_id] = (descriptor, dict(layers))
         self.resident_bytes += num_bytes
         return num_bytes
+
+    def can_register(self, num_bytes: int) -> bool:
+        return (
+            len(self._catalog) < self.max_entries
+            and 0 < num_bytes <= self.capacity_bytes - self.resident_bytes
+        )
 
     def _resolve(self, descriptor: HistoryDescriptor) -> dict[str, ForgeHistoryLayer]:
         entry = self._catalog.get(descriptor.entry_id)
