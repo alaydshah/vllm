@@ -82,7 +82,7 @@ class ForgeHistoryLayer:
 
 
 class ForgeBatchPlanner:
-    """One model stream, one GPU metadata buffer and bounded pinned copies."""
+    """Bounded query rows on one model stream with preallocated scratch."""
 
     def __init__(
         self,
@@ -157,7 +157,29 @@ class ForgeBatchPlanner:
         self,
         lengths: Sequence[int],
         histories: Sequence[Mapping[str, ForgeHistoryLayer] | None],
+        *,
+        query_lengths: tuple[int, ...] | None = None,
     ) -> dict[str, DecodeBinding]:
+        if query_lengths is not None:
+            if (
+                len(query_lengths) != len(lengths)
+                or len(histories) != len(lengths)
+                or any(count <= 0 for count in query_lengths)
+                or sum(query_lengths) > self.max_batch
+            ):
+                raise ValueError("resident prefill exceeds Forge query capacity")
+            # Each query ends at its own absolute position, even though native
+            # KV update has already stored the entire chunk in the same pages.
+            lengths = [
+                visible
+                for end, count in zip(lengths, query_lengths)
+                for visible in range(end - count + 1, end + 1)
+            ]
+            histories = [
+                history
+                for history, count in zip(histories, query_lengths)
+                for _ in range(count)
+            ]
         batch = len(lengths)
         if (
             not 0 < batch <= self.max_batch

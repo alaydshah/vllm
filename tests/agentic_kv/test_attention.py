@@ -42,7 +42,7 @@ def test_workspace_reserves_scores_only_when_collection_is_enabled():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native backend imports")
-def test_external_metadata_rejects_compressed_prefill_and_preserves_page_table():
+def test_external_metadata_repeats_page_rows_for_compressed_prefill():
     from vllm.agentic_kv.attention.backend import ForgeMetadataBuilder
 
     builder = ForgeMetadataBuilder.__new__(ForgeMetadataBuilder)
@@ -51,7 +51,7 @@ def test_external_metadata_rejects_compressed_prefill_and_preserves_page_table()
         max_query_len=1,
         num_reqs=2,
         num_actual_tokens=2,
-        block_table_tensor=torch.zeros(2, 3, dtype=torch.int32),
+        block_table_tensor=torch.tensor([[4, 1, 2], [7, 6, 3]], dtype=torch.int32),
         slot_mapping=torch.zeros(2, dtype=torch.int64),
         seq_lens_cpu_upper_bound=torch.ones(2, dtype=torch.int32),
         external_prefix_lengths=np.array([16, 0]),
@@ -63,12 +63,19 @@ def test_external_metadata_rejects_compressed_prefill_and_preserves_page_table()
     common.max_query_len = 2
     common.num_actual_tokens = 3
     common.query_start_loc_cpu = torch.tensor([0, 2, 3])
-    with pytest.raises(NotImplementedError, match="leading single-query"):
+    with pytest.raises(ValueError, match="query-length ordering"):
         builder.build(0, common)
     common.query_start_loc_cpu = torch.tensor([0, 1, 3])
+    device = torch.device("cuda")
+    common.query_start_loc = common.query_start_loc_cpu.to(device)
+    common.block_table_tensor = common.block_table_tensor.to(device)
     common.external_prefix_lengths = np.array([0, 16])
-    with pytest.raises(NotImplementedError, match="leading single-query"):
-        builder.build(0, common)
+    common.mm_req_doc_ranges = common.rswa_prefix_lens = None
+    metadata = builder.build(0, common)
+    assert metadata.num_forge_requests == 2
+    assert metadata.num_forge_tokens == 3
+    assert metadata.forge_query_lengths == (1, 2)
+    assert metadata.block_table.tolist() == [[4, 1, 2], [7, 6, 3], [7, 6, 3]]
     with pytest.raises(NotImplementedError, match="cascade attention"):
         builder.build(16, common)
 

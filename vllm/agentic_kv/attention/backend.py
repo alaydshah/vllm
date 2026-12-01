@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Native packed-page attention with Forge for external-prefix decode."""
+"""Native packed-page attention with Forge for external prefixes."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -50,18 +50,25 @@ class ForgeMetadata:
     """Native batch metadata and the two contiguous attention sub-batches."""
 
     num_actual_tokens: int
-    # The leading single-query rows only. Slot mapping still covers all tokens.
+    # One page-table row per Forge query. Slot mapping covers the native batch.
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     seq_lens_cpu: torch.Tensor | None = None
     external_prefix_lengths: tuple[int, ...] | None = None
     dense_prefill: _DenseMetadata | None = None
+    forge_query_lengths: tuple[int, ...] | None = None
 
     @property
-    def num_decode_tokens(self) -> int:
+    def num_forge_tokens(self) -> int:
         if self.dense_prefill is None:
             return self.num_actual_tokens
         return self.num_actual_tokens - self.dense_prefill.num_actual_tokens
+
+    @property
+    def num_forge_requests(self) -> int:
+        if self.forge_query_lengths is None:
+            return self.num_forge_tokens
+        return len(self.forge_query_lengths)
 
 
 class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetadata]):
@@ -109,47 +116,42 @@ class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetada
             )
         dense_prefill = None
         block_table = common.block_table_tensor
+        forge_query_lengths = None
         if common.max_query_len != 1 or common.num_reqs != common.num_actual_tokens:
-            # Native v2 orders non-speculative single-query requests first.
-            decodes, prefills, decode_tokens, prefill_tokens = (
-                split_decodes_and_prefills(common)
-            )
+            # Native v2 orders non-speculative requests by query length.
+            starts = common.query_start_loc_cpu
+            query_lengths = (starts[1:] - starts[:-1]).tolist()
             if (
-                not decodes
-                or decode_tokens != decodes
-                or prefix_lengths[decodes:].any()
+                len(query_lengths) != common.num_reqs
+                or int(starts[0]) != 0
+                or int(starts[-1]) != common.num_actual_tokens
+                or query_lengths[0] <= 0
+                or any(a > b for a, b in zip(query_lengths, query_lengths[1:]))
             ):
-                raise NotImplementedError(
-                    "Forge external prefixes require leading single-query rows"
-                )
-            if (
-                not prefills
-                or common.mm_req_doc_ranges
-                or common.rswa_prefix_lens is not None
-            ):
+                raise ValueError("Forge requires native query-length ordering")
+            if common.mm_req_doc_ranges or common.rswa_prefix_lens is not None:
                 raise NotImplementedError("unsupported Forge mixed prefill metadata")
-            seq_lens_cpu = common.seq_lens_cpu_upper_bound
-            if seq_lens_cpu is None or seq_lens_cpu.device.type != "cpu":
-                raise ValueError("Forge mixed prefill requires CPU sequence lengths")
-            block_table = block_table[:decodes]
-            # Rebase only the dense query offsets; native write slots and page IDs
-            # stay physical. The two output slices remain in native token order.
-            dense_common = CommonAttentionMetadata(
-                query_start_loc=common.query_start_loc[decodes:] - decode_tokens,
-                query_start_loc_cpu=common.query_start_loc_cpu[decodes:]
-                - decode_tokens,
-                seq_lens=common.seq_lens[decodes:],
-                seq_lens_cpu_upper_bound=seq_lens_cpu[decodes:],
-                num_reqs=prefills,
-                num_actual_tokens=prefill_tokens,
-                max_query_len=common.max_query_len,
-                max_seq_len=int(seq_lens_cpu[decodes:].max()),
-                block_table_tensor=common.block_table_tensor[decodes:],
-                slot_mapping=common.slot_mapping[decode_tokens:],
-            )
-            dense_prefill = self._dense.build(
-                common_prefix_len, dense_common, fast_build
-            )
+            decodes, _, _, _ = split_decodes_and_prefills(common)
+            last_external = int(prefix_lengths.nonzero()[0][-1])
+            forge_requests = max(decodes, last_external + 1)
+            forge_tokens = int(starts[forge_requests])
+            block_table = block_table[:forge_requests]
+            if forge_tokens != forge_requests:
+                forge_query_lengths = tuple(query_lengths[:forge_requests])
+                if forge_requests == 1:
+                    block_table = block_table.expand(forge_tokens, -1)
+                else:
+                    gpu_starts = common.query_start_loc[: forge_requests + 1]
+                    block_table = torch.repeat_interleave(
+                        block_table,
+                        gpu_starts[1:] - gpu_starts[:-1],
+                        dim=0,
+                        output_size=forge_tokens,
+                    )
+            if forge_requests < common.num_reqs:
+                dense_prefill = self._build_dense_suffix(
+                    common, forge_requests, forge_tokens, fast_build
+                )
         return ForgeMetadata(
             common.num_actual_tokens,
             block_table,
@@ -157,7 +159,34 @@ class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetada
             common.seq_lens_cpu_upper_bound,
             tuple(prefix_lengths.tolist()),
             dense_prefill,
+            forge_query_lengths,
         )
+
+    def _build_dense_suffix(
+        self,
+        common: CommonAttentionMetadata,
+        row: int,
+        token: int,
+        fast_build: bool,
+    ) -> _DenseMetadata:
+        seq_lens_cpu = common.seq_lens_cpu_upper_bound
+        if seq_lens_cpu is None or seq_lens_cpu.device.type != "cpu":
+            raise ValueError("Forge mixed prefill requires CPU sequence lengths")
+        # Rebase only the dense query offsets; native write slots and page IDs
+        # stay physical. The two output slices remain in native token order.
+        dense_common = CommonAttentionMetadata(
+            query_start_loc=common.query_start_loc[row:] - token,
+            query_start_loc_cpu=common.query_start_loc_cpu[row:] - token,
+            seq_lens=common.seq_lens[row:],
+            seq_lens_cpu_upper_bound=seq_lens_cpu[row:],
+            num_reqs=common.num_reqs - row,
+            num_actual_tokens=common.num_actual_tokens - token,
+            max_query_len=common.max_query_len,
+            max_seq_len=int(seq_lens_cpu[row:].max()),
+            block_table_tensor=common.block_table_tensor[row:],
+            slot_mapping=common.slot_mapping[token:],
+        )
+        return self._dense.build(0, dense_common, fast_build)
 
 
 class ForgeAiterMetadataBuilder(ForgeMetadataBuilder):
@@ -253,7 +282,7 @@ class _ForgeAttentionImpl(AttentionImpl):
         ):
             raise NotImplementedError("unsupported Forge attention configuration")
         batch = binding.workspace.plan.batch
-        if attn_metadata.num_decode_tokens != batch:
+        if attn_metadata.num_forge_tokens != batch:
             raise ValueError("native batch does not match the bound decode plan")
         # Views only; native do_kv_cache_update already wrote the current tokens.
         key_cache, value_cache = kv_cache.transpose(1, 2).split(256, dim=-1)

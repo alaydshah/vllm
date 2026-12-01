@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Ready worker histories and the eager Forge decode handoff."""
+"""Ready worker histories and the eager Forge attention handoff."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -130,33 +130,41 @@ class ResidentDecode:
             for req_id in request_ids
         )
         lengths: list[int] | None = None
-        decode_tokens = 0
+        forge_requests = 0
+        query_lengths: tuple[int, ...] | None = None
         for layer in metadata.values():
             if (
                 not isinstance(layer, ForgeMetadata)
-                or not 0 < layer.num_decode_tokens <= len(request_ids)
-                or layer.block_table.shape[0] != layer.num_decode_tokens
+                or not 0 < layer.num_forge_requests <= len(request_ids)
+                or layer.block_table.shape[0] != layer.num_forge_tokens
+                or (
+                    layer.forge_query_lengths is not None
+                    and sum(layer.forge_query_lengths) != layer.num_forge_tokens
+                )
                 or layer.seq_lens_cpu is None
                 or layer.seq_lens_cpu.device.type != "cpu"
                 or layer.seq_lens_cpu.shape != (len(request_ids),)
             ):
                 raise ValueError("invalid native metadata for resident decode")
             if layer.external_prefix_lengths != prefixes or any(
-                prefixes[layer.num_decode_tokens :]
+                prefixes[layer.num_forge_requests :]
             ):
                 raise ValueError(
                     "resident histories do not match native prefix lengths"
                 )
             this_layer = layer.seq_lens_cpu.tolist()
             if lengths is not None and (
-                lengths != this_layer or decode_tokens != layer.num_decode_tokens
+                lengths != this_layer
+                or forge_requests != layer.num_forge_requests
+                or query_lengths != layer.forge_query_lengths
             ):
                 raise ValueError("native attention layers disagree on batch geometry")
             lengths = this_layer
-            decode_tokens = layer.num_decode_tokens
+            forge_requests = layer.num_forge_requests
+            query_lengths = layer.forge_query_lengths
         assert lengths is not None
         ordered: list[Mapping[str, ForgeHistoryLayer] | None] = []
-        for req_id in request_ids[:decode_tokens]:
+        for req_id in request_ids[:forge_requests]:
             descriptor = histories.get(req_id)
             if descriptor is None:
                 ordered.append(None)
@@ -170,7 +178,7 @@ class ResidentDecode:
                 raise ValueError("native request does not hold the resident history")
             ordered.append(self._resolve(descriptor))
         context.additional_kwargs[FORGE_DECODE_BINDINGS] = self.planner.build(
-            lengths[:decode_tokens], ordered
+            lengths[:forge_requests], ordered, query_lengths=query_lengths
         )
         self._active = tuple(histories)
 

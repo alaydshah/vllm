@@ -40,7 +40,9 @@ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 def setup():
     init_none_hash(sha256)
 
-    def create(num_blocks=12, *, forge=False, block_size=16, max_num_seqs=1):
+    def create(
+        num_blocks=12, *, forge=False, block_size=16, max_num_seqs=1, prefill_queries=1
+    ):
         heads, size, dtype = (
             (4, 256, torch.bfloat16) if forge else (1, 1, torch.float32)
         )
@@ -70,13 +72,16 @@ def setup():
                     "history_capacity_bytes": 16_000 if forge else 300,
                     "history_max_entries": 3,
                     "experimental_resident_decode": forge,
+                    "resident_prefill_max_queries": prefill_queries,
                 },
             ),
             use_v2_model_runner=True,
             speculative_config=None,
             parallel_config=ParallelConfig(),
             scheduler_config=SimpleNamespace(
-                disable_hybrid_kv_cache_manager=False, max_num_seqs=max_num_seqs
+                disable_hybrid_kv_cache_manager=False,
+                max_num_seqs=max_num_seqs,
+                max_num_batched_tokens=128,
             ),
             model_config=SimpleNamespace(max_model_len=256),
             max_concurrent_batches=2,
@@ -347,10 +352,11 @@ def _forge_planner(device, max_batch, max_seq_len):
 
 
 @pytest.mark.parametrize("aiter", [False, True], ids=["triton", "aiter-unified"])
-def test_native_dense_prefill_with_resident_decode_and_cancellation(
-    setup, monkeypatch, aiter
+@pytest.mark.parametrize("prefill_queries", [1, 3])
+def test_native_returning_prefill_decode_and_cancellation(
+    setup, monkeypatch, aiter, prefill_queries
 ):
-    """A returning decode runs alongside dense prefill in a native batch."""
+    """A returning prompt attends causally, then decodes beside dense prefill."""
     device = _forge_device()
     from tests.v1.core.utils import create_scheduler
     from vllm.agentic_kv.attention.backend import (
@@ -383,7 +389,7 @@ def test_native_dense_prefill_with_resident_decode_and_cancellation(
     page = backend.get_preferred_block_size(16)
 
     admission, manager, config, cache_config = setup(
-        3, forge=True, block_size=page, max_num_seqs=2
+        3, forge=True, block_size=page, max_num_seqs=2, prefill_queries=prefill_queries
     )
     connector = KVConnectorFactory.create_connector(
         config, KVConnectorRole.WORKER, cache_config
@@ -402,7 +408,8 @@ def test_native_dense_prefill_with_resident_decode_and_cancellation(
     scheduler.kv_cache_config = cache_config
     scheduler.kv_cache_manager = manager
     scheduler.connector = admission
-    req = request(tokens=list(range(page + 1)), block_size=page)
+    prompt_end = page + prefill_queries
+    req = request(tokens=list(range(prompt_end)), block_size=page)
     descriptor = HistoryDescriptor(
         "fixed",
         "bank1",
@@ -411,10 +418,15 @@ def test_native_dense_prefill_with_resident_decode_and_cancellation(
     )
     resident = ResidentDecode(
         "test-engine",
-        _forge_planner(device, 2, 256),
+        _forge_planner(device, 2 * prefill_queries, 256),
         capacity_bytes=16_000,
         max_entries=2,
     )
+    if prefill_queries > 1:
+        with monkeypatch.context() as patch:
+            patch.setattr(resident.planner, "max_batch", 2)
+            with pytest.raises(ValueError, match="capacity does not cover"):
+                connector.install_resident_decode(resident)
     connector.install_resident_decode(resident)
     packed = {"layer": _constant_history_layer(page, 1, device)}
     ready = torch.cuda.Event()
@@ -438,13 +450,16 @@ def test_native_dense_prefill_with_resident_decode_and_cancellation(
     registration.kv_connector_worker_meta = MsgpackDecoder(AgenticKVReady).decode(wire)
     scheduler._update_from_kv_xfer_finished(registration)
     assert admission.history_store.resident_bytes == resident.resident_bytes > 0
-    assert admission.get_num_new_matched_tokens(
-        request("prefill", list(range(page + 2)), block_size=page), 0
-    ) == (0, False)
+    too_long = request("over-cap", list(range(prompt_end + 1)), block_size=page)
+    assert admission.get_num_new_matched_tokens(too_long, 0) == (0, False)
+    assert (
+        too_long.request_id
+        not in manager.coordinator.single_type_managers[0].external_prefixes
+    )
 
     scheduler.add_request(req)
     scheduled = scheduler.schedule()
-    assert scheduled.num_scheduled_tokens == {"A": 1}
+    assert scheduled.num_scheduled_tokens == {"A": prefill_queries}
     assert scheduled.has_sync_kv_loads
     (native_block,) = scheduled.scheduled_new_reqs[0].block_ids[0]
     runner = GPUModelRunner.__new__(GPUModelRunner)
@@ -552,17 +567,22 @@ def test_native_dense_prefill_with_resident_decode_and_cancellation(
         assert reply.finished_sending is None
         return output, reply, batch
 
-    first, reply, batch = enqueue(scheduled, page, [native_block * page], [page + 2])
+    first, reply, batch = enqueue(
+        scheduled,
+        page,
+        list(range(native_block * page, native_block * page + prefill_queries)),
+        [page + 2 + 2 * i for i in range(prefill_queries)],
+    )
     runner.postprocess_sampled(
         batch.idx_mapping,
-        torch.tensor([[page + 1]], device=device, dtype=torch.int32),
+        torch.tensor([[prompt_end]], device=device, dtype=torch.int32),
         torch.ones(1, device=device, dtype=torch.int32),
         torch.zeros(1, device=device, dtype=torch.int32),
         batch.query_start_loc,
     )
     scheduler.update_from_output(
         scheduled,
-        ModelRunnerOutput(["A"], {"A": 0}, [[page + 1]], kv_connector_output=reply),
+        ModelRunnerOutput(["A"], {"A": 0}, [[prompt_end]], kv_connector_output=reply),
     )
     scheduler.add_request(request("B", [201, 202, 203], block_size=page))
     second_step = scheduler.schedule()
@@ -573,12 +593,16 @@ def test_native_dense_prefill_with_resident_decode_and_cancellation(
     runner.add_requests(second_step)
     runner.update_requests(second_step)
     a_slot = runner.req_states.req_id_to_index["A"]
-    assert runner.req_states.num_computed_tokens_np[a_slot] == page + 1
+    assert runner.req_states.num_computed_tokens_np[a_slot] == prompt_end
+    decode_value = page + 2 + 2 * prefill_queries
     second, _, mixed = enqueue(
         second_step,
-        page + 1,
-        [native_block * page + 1, *range(dense_block * page, dense_block * page + 3)],
-        [page + 4, 2, 4, 6],
+        prompt_end,
+        [
+            native_block * page + prefill_queries,
+            *range(dense_block * page, dense_block * page + 3),
+        ],
+        [decode_value, 2, 4, 6],
         hold_completion=True,
     )
     assert mixed.req_ids == ["A", "B"]
@@ -599,11 +623,18 @@ def test_native_dense_prefill_with_resident_decode_and_cancellation(
     assert "A" not in scheduler.requests
     assert admission.history_store.evict("fixed") is not None
     assert not scheduler.has_requests()
-    torch.testing.assert_close(first, torch.full_like(first, 2), rtol=0, atol=0)
-    expected = torch.tensor([3, 2, 3, 4], device=device, dtype=kv.dtype).view(4, 1, 1)
+    first_ref = torch.arange(2, prefill_queries + 2, device=device, dtype=kv.dtype)
+    torch.testing.assert_close(
+        first, first_ref.view(-1, 1, 1).expand_as(first), rtol=0, atol=0
+    )
+    expected = torch.tensor(
+        [prefill_queries + 2, 2, 3, 4], device=device, dtype=kv.dtype
+    ).view(4, 1, 1)
     torch.testing.assert_close(second, expected.expand_as(second), rtol=0, atol=0)
-    torch.testing.assert_close(kv[native_block, :, 1, :256], key[0], rtol=0, atol=0)
-    assert bool((kv[native_block, :, 1, 256:] == page + 4).all())
+    torch.testing.assert_close(
+        kv[native_block, :, prefill_queries, :256], key[0], rtol=0, atol=0
+    )
+    assert bool((kv[native_block, :, prefill_queries, 256:] == decode_value).all())
 
 
 def test_forge_planner_reads_distinct_histories_in_mixed_batch():

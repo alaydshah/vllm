@@ -91,6 +91,14 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._resident_decode_enabled = (
             extra.get("experimental_resident_decode") is True
         )
+        self._resident_prefill_max_queries = extra.get(
+            "resident_prefill_max_queries", 1
+        )
+        if (
+            type(self._resident_prefill_max_queries) is not int
+            or self._resident_prefill_max_queries < 1
+        ):
+            raise ValueError("resident_prefill_max_queries must be a positive integer")
         if role == KVConnectorRole.WORKER and not self._resident_decode_enabled:
             raise NotImplementedError("Agentic KV worker reader is not installed")
         self.namespace = extra["history_namespace"]
@@ -158,12 +166,13 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if lease is None:
             return 0, False
-        if (
-            self._resident_decode_enabled
-            and request.num_prompt_tokens - lease.history.prefix_tokens != 1
+        if self._resident_decode_enabled and (
+            request.resumable
+            or request.num_prompt_tokens - lease.history.prefix_tokens
+            > self._resident_prefill_max_queries
         ):
             if req_id in self._admissions:
-                raise ValueError("retry changed the resident decode query length")
+                raise ValueError("retry changed resident prefill eligibility")
             self.history_store.release(lease)
             return 0, False
         try:
@@ -271,10 +280,14 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             raise ValueError("resident worker capacity exceeds scheduler budget")
         model_config = self._vllm_config.model_config
-        max_num_seqs = self._vllm_config.scheduler_config.max_num_seqs
+        scheduler_config = self._vllm_config.scheduler_config
+        max_queries = min(
+            scheduler_config.max_num_seqs * self._resident_prefill_max_queries,
+            scheduler_config.max_num_batched_tokens,
+        )
         if (
             model_config is None
-            or worker.planner.max_batch < max_num_seqs
+            or worker.planner.max_batch < max_queries
             or worker.planner.max_seq_len < model_config.max_model_len
             or worker.planner.copy_slots < self._vllm_config.max_concurrent_batches
         ):
