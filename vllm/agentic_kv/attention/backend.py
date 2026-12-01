@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Explicitly registered, decode-only Forge backend; serving remains gated."""
+"""Native Triton for dense batches and Forge for external-prefix decode."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -24,7 +24,9 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_b
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionImpl,
     TritonAttentionMetadata,
+    TritonAttentionMetadataBuilder,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -37,9 +39,12 @@ class ForgeMetadata:
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     seq_lens_cpu: torch.Tensor | None = None
+    external_prefix_lengths: tuple[int, ...] | None = None
 
 
-class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata]):
+class ForgeMetadataBuilder(
+    AttentionMetadataBuilder[ForgeMetadata | TritonAttentionMetadata]
+):
     # Kernel replay is validated separately. Native capture/job binding is pending.
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
 
@@ -51,26 +56,43 @@ class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        assert isinstance(kv_cache_spec, AttentionSpec)
+        self._dense = TritonAttentionMetadataBuilder(
+            kv_cache_spec, layer_names, vllm_config, device
+        )
 
     def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-    ) -> ForgeMetadata:
+    ) -> ForgeMetadata | TritonAttentionMetadata:
         common = common_attn_metadata
+        if common_prefix_len:
+            raise NotImplementedError(
+                "Forge backend does not support cascade attention"
+            )
+        prefix_lengths = common.external_prefix_lengths
+        if prefix_lengths is not None and (
+            prefix_lengths.shape != (common.num_reqs,) or (prefix_lengths < 0).any()
+        ):
+            raise ValueError("invalid native external prefix lengths")
+        if prefix_lengths is None or not prefix_lengths.any():
+            return self._dense.build(common_prefix_len, common, fast_build)
         if (
-            common_prefix_len
-            or not common.causal
+            common.causal is not True
             or common.max_query_len != 1
             or common.num_reqs != common.num_actual_tokens
         ):
-            raise NotImplementedError("Forge backend currently supports decode only")
+            raise NotImplementedError(
+                "Forge external-prefix batches require single-query decode"
+            )
         return ForgeMetadata(
             common.num_actual_tokens,
             common.block_table_tensor,
             common.slot_mapping,
             common.seq_lens_cpu_upper_bound,
+            tuple(prefix_lengths.tolist()),
         )
 
 
@@ -95,7 +117,7 @@ class DecodeBinding:
 
 
 class ForgeAttentionImpl(TritonAttentionImpl):
-    """Use the native Triton cache writer; substitute only the attention reader."""
+    """Use the native cache writer and select the reader by metadata type."""
 
     supports_dense_mha_prefill: ClassVar[bool] = False
 
@@ -115,6 +137,18 @@ class ForgeAttentionImpl(TritonAttentionImpl):
     ) -> torch.Tensor:
         if attn_metadata is None:
             return output.fill_(0)
+        if isinstance(attn_metadata, TritonAttentionMetadata):
+            return super().forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                output_scale,
+                output_block_scale,
+            )
         binding = self.binding
         if binding is None:
             from vllm.forward_context import (

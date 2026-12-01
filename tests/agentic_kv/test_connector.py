@@ -444,7 +444,7 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
         _k_scale=torch.ones((), device=device),
         _v_scale=torch.ones((), device=device),
     )
-    builder = ForgeMetadataBuilder(None, [], None, device)
+    builder = ForgeMetadataBuilder.__new__(ForgeMetadataBuilder)
     query = torch.zeros(1, 24, 256, device=device, dtype=torch.bfloat16)
     key = torch.zeros(1, 4, 256, device=device, dtype=torch.bfloat16)
     completion = torch.cuda.Event()
@@ -482,12 +482,22 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
                 block_table_tensor=table,
                 slot_mapping=slots,
                 seq_lens_cpu_upper_bound=torch.tensor([position + 1]),
+                external_prefix_lengths=runner.req_states.external_prefix_lengths_np[
+                    [0]
+                ],
             ),
         )
         context = ForwardContext({"layer": layer}, {"layer": meta}, {"layer": slots})
         output = torch.empty_like(query)
         value = torch.full_like(key, value_for_token)
         with override_forward_context(context):
+            if position == 16:
+                # A missing or wrong descriptor must not reinterpret the page table.
+                wrong = replace(
+                    descriptor, key=replace(descriptor.key, prefix_tokens=32)
+                )
+                with pytest.raises(ValueError, match="native prefix lengths"):
+                    resident.prepare(["A"], {"A": wrong})
             worker.pre_forward(step, request_ids=["A"])
             dep = unified_kv_cache_update(key, value, "layer")
             unified_attention_with_output(

@@ -122,6 +122,9 @@ class InputBatch:
     # CPU ownership snapshot; backend must revalidate before GPU submission.
     statistics_owners: tuple["StatisticsHandle | None", ...] | None = None
 
+    # Native request offsets in batch order, for layouts with an external prefix.
+    external_prefix_lengths: np.ndarray | None = None
+
     @classmethod
     def make_dummy(
         cls,

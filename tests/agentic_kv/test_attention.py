@@ -3,6 +3,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -41,10 +42,10 @@ def test_workspace_reserves_scores_only_when_collection_is_enabled():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native backend imports")
-def test_native_metadata_rejects_prefill_and_preserves_page_table():
+def test_external_metadata_rejects_prefill_and_preserves_page_table():
     from vllm.agentic_kv.attention.backend import ForgeMetadataBuilder
 
-    builder = ForgeMetadataBuilder(None, [], None, torch.device("cpu"))
+    builder = ForgeMetadataBuilder.__new__(ForgeMetadataBuilder)
     common = SimpleNamespace(
         causal=True,
         max_query_len=1,
@@ -53,16 +54,86 @@ def test_native_metadata_rejects_prefill_and_preserves_page_table():
         block_table_tensor=torch.zeros(2, 3, dtype=torch.int32),
         slot_mapping=torch.zeros(2, dtype=torch.int64),
         seq_lens_cpu_upper_bound=torch.ones(2, dtype=torch.int32),
+        external_prefix_lengths=np.array([16, 0]),
     )
     metadata = builder.build(0, common)
     assert metadata.block_table is common.block_table_tensor
     assert metadata.slot_mapping is common.slot_mapping
+    assert metadata.external_prefix_lengths == (16, 0)
     common.max_query_len = 2
-    with pytest.raises(NotImplementedError, match="decode only"):
+    with pytest.raises(NotImplementedError, match="single-query decode"):
         builder.build(0, common)
     common.max_query_len = 1
-    with pytest.raises(NotImplementedError, match="decode only"):
+    with pytest.raises(NotImplementedError, match="cascade attention"):
         builder.build(16, common)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU attention kernels")
+def test_forge_dense_prefill_and_decode_use_native_triton():
+    from vllm.agentic_kv.attention.backend import (
+        ForgeAttentionImpl,
+        ForgeMetadataBuilder,
+    )
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=4, head_size=256, dtype=dtype)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}
+        ),
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda _: 24,
+            get_num_kv_heads=lambda _: 4,
+            get_head_size=lambda: 256,
+            rswa_window=None,
+        ),
+        parallel_config=None,
+    )
+    builder = ForgeMetadataBuilder(spec, [], config, device)
+    impl = ForgeAttentionImpl(24, 256, 0.0625, 4, None, None, "auto")
+    layer = SimpleNamespace(
+        _k_scale=torch.ones((), device=device), _v_scale=torch.ones((), device=device)
+    )
+    cache = torch.zeros((2, 4, 16, 512), device=device, dtype=dtype)
+    table = torch.tensor([[1]], device=device, dtype=torch.int32)
+
+    def forward(position, values, prefix_lengths):
+        n = len(values)
+        start = torch.tensor([0, n], dtype=torch.int32)
+        slots = torch.arange(16 + position, 16 + position + n, device=device)
+        common = CommonAttentionMetadata(
+            query_start_loc=start.to(device),
+            query_start_loc_cpu=start,
+            seq_lens=torch.tensor([position + n], device=device, dtype=torch.int32),
+            num_reqs=1,
+            num_actual_tokens=n,
+            max_query_len=n,
+            max_seq_len=position + n,
+            block_table_tensor=table,
+            slot_mapping=slots,
+            external_prefix_lengths=prefix_lengths,
+        )
+        metadata = builder.build(0, common)
+        assert isinstance(metadata, TritonAttentionMetadata)
+        query = torch.zeros((n, 24, 256), device=device, dtype=dtype)
+        key = torch.zeros((n, 4, 256), device=device, dtype=dtype)
+        value = torch.tensor(values, device=device, dtype=dtype).view(n, 1, 1)
+        value = value.expand_as(key).contiguous()
+        output = torch.empty_like(query)
+        impl.do_kv_cache_update(layer, key, value, cache, slots)
+        return impl.forward(layer, query, key, value, cache, metadata, output)
+
+    # Zero Q/K gives uniform causal attention over the values written so far.
+    prefill = forward(0, [2, 4], None)
+    decode = forward(2, [6], np.zeros(1, dtype=np.int64))
+    expected = torch.tensor([2, 3], device=device, dtype=dtype).view(2, 1, 1)
+    torch.testing.assert_close(prefill, expected.expand_as(prefill), rtol=0, atol=0)
+    torch.testing.assert_close(decode, torch.full_like(decode, 4), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="native backend imports")
@@ -83,4 +154,12 @@ def test_custom_backend_registration_and_unbound_reader_fail_closed(monkeypatch)
     assert not ForgeAttentionBackend.supports_head_size(128)
     impl = ForgeAttentionImpl.__new__(ForgeAttentionImpl)
     with pytest.raises(RuntimeError, match="bind a validated"):
-        impl.forward(None, None, None, None, None, ForgeMetadata(1, None, None), None)
+        impl.forward(
+            None,
+            None,
+            None,
+            None,
+            None,
+            ForgeMetadata(1, None, None, external_prefix_lengths=(16,)),
+            None,
+        )

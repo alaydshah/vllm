@@ -362,6 +362,7 @@ def test_external_prefix_metadata_precedes_native_slot_preparation():
         assert runner.req_states.num_reqs == 0
     output.kv_connector_metadata = valid_metadata
     runner.add_requests(output)
+    assert runner.req_states.external_prefix_lengths_np.tolist() == [64]
     runner.block_tables.apply_staged_writes()
     batch = SimpleNamespace(
         idx_mapping=torch.tensor([0], dtype=torch.int32, device=device),
@@ -378,6 +379,7 @@ def test_external_prefix_metadata_precedes_native_slot_preparation():
     new_req.num_computed_tokens = 0
     output.kv_connector_metadata = None
     runner.add_requests(output)
+    assert runner.req_states.external_prefix_lengths_np.tolist() == [0]
     runner.block_tables.apply_staged_writes()
     batch.positions.fill_(11)
     _, slots = runner.prepare_attn(batch)

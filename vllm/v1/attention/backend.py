@@ -475,6 +475,9 @@ class CommonAttentionMetadata:
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
+    external_prefix_lengths: np.ndarray | None = None
+    """CPU storage offsets for each row. Zero indicates a fully native row."""
+
     def batch_size(self) -> int:
         return self.seq_lens.shape[0]
 
@@ -551,6 +554,7 @@ class CommonAttentionMetadata:
             seq_lens_cpu_upper_bound=maybe_slice_reqs(self.seq_lens_cpu_upper_bound),
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),
+            external_prefix_lengths=maybe_slice_reqs(self.external_prefix_lengths),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
             replayssm_decode_base_cpu=maybe_slice_reqs(self.replayssm_decode_base_cpu),
         )

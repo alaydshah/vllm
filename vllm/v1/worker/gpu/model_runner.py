@@ -1455,6 +1455,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             out=seq_lens_cpu_upper_bound_np[:num_reqs],
         )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
+        prefix_lengths = self.req_states.external_prefix_lengths_np
+        external_prefix_lengths = None
+        if prefix_lengths is not None:
+            external_prefix_lengths = np.zeros(num_reqs_padded, dtype=np.int64)
+            external_prefix_lengths[:num_reqs] = prefix_lengths[idx_mapping_np]
 
         prompt_lens = None
         if self.model_config.rswa_window is not None:
@@ -1478,6 +1483,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             query_start_loc_np=query_start_loc_np,
             seq_lens=seq_lens,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            external_prefix_lengths=external_prefix_lengths,
             dcp_local_seq_lens=None,
             num_computed_tokens_np=num_computed_tokens_np,
             prefill_len_np=batch_req_state.prefill_len_np,

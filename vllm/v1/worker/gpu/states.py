@@ -33,6 +33,7 @@ class RequestState:
         # Optional immutable storage offset, owned by the native request slot.
         # Allocate only when an external-prefix request is admitted.
         self.external_prefix_lengths: StagedWriteTensor | None = None
+        self.external_prefix_lengths_np: np.ndarray | None = None
         self.statistics_pool: StatisticsPool | None = None
         self.statistics_handles: list[StatisticsHandle | None] | None = None
         self.req_id_to_index: dict[str, int] = {}
@@ -115,6 +116,9 @@ class RequestState:
             self.external_prefix_lengths = StagedWriteTensor(
                 self.max_num_reqs, dtype=torch.int64, device=self.device
             )
+            self.external_prefix_lengths_np = np.zeros(
+                self.max_num_reqs, dtype=np.int64
+            )
         req_idx = self.free_indices.pop()
         self.req_id_to_index[req_id] = req_idx
         self.index_to_req_id[req_idx] = req_id
@@ -125,6 +129,8 @@ class RequestState:
             self.external_prefix_lengths.stage_write_elem(
                 req_idx, external_prefix_length
             )
+            assert self.external_prefix_lengths_np is not None
+            self.external_prefix_lengths_np[req_idx] = external_prefix_length
         self.max_seq_len[req_idx] = prompt_len + max_tokens
         self.prompt_len.np[req_idx] = prompt_len
         prefill_len = len(all_token_ids)

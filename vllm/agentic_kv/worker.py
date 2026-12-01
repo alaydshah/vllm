@@ -125,6 +125,10 @@ class ResidentDecode:
             or metadata.keys() != set(self.planner.layers)
         ):
             raise ValueError("resident decode requires eager Forge layers")
+        prefixes = tuple(
+            histories[req_id].key.prefix_tokens if req_id in histories else 0
+            for req_id in request_ids
+        )
         lengths: list[int] | None = None
         for layer in metadata.values():
             if (
@@ -135,6 +139,10 @@ class ResidentDecode:
                 or layer.seq_lens_cpu.shape != (len(request_ids),)
             ):
                 raise ValueError("invalid native metadata for resident decode")
+            if layer.external_prefix_lengths != prefixes:
+                raise ValueError(
+                    "resident histories do not match native prefix lengths"
+                )
             this_layer = layer.seq_lens_cpu.tolist()
             if lengths is not None and lengths != this_layer:
                 raise ValueError("native attention layers disagree on sequence lengths")
