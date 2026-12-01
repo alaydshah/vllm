@@ -27,6 +27,7 @@ class BlockTables:
         cp_rank: int = 0,
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
+        external_prefix_groups: list[bool] | None = None,
     ):
         self.block_sizes = block_sizes
         self.kernel_block_sizes = kernel_block_sizes
@@ -44,6 +45,14 @@ class BlockTables:
             slot_mapping_enabled = [True] * self.num_kv_cache_groups
         assert len(slot_mapping_enabled) == self.num_kv_cache_groups
         self._slot_mapping_enabled = slot_mapping_enabled
+        if external_prefix_groups is not None:
+            assert len(external_prefix_groups) == self.num_kv_cache_groups
+        self.external_prefix_groups = external_prefix_groups
+        self._external_prefix_group_mask = (
+            torch.tensor(external_prefix_groups, dtype=torch.bool, device=device)
+            if external_prefix_groups is not None
+            else None
+        )
 
         self.blocks_per_kv_block = [
             bs // kbs for bs, kbs in zip(block_sizes, kernel_block_sizes)
@@ -242,6 +251,7 @@ class BlockTables:
             slot_mappings.stride(0),
             self.cp_rank,
             external_prefix_lengths,
+            self._external_prefix_group_mask,
             (
                 external_prefix_lengths.stride(0)
                 if external_prefix_lengths is not None
@@ -251,6 +261,7 @@ class BlockTables:
             self.num_blocks.gpu,
             self.num_blocks.gpu.stride(0),
             HAS_EXTERNAL_PREFIX=external_prefix_lengths is not None,
+            HAS_EXTERNAL_PREFIX_GROUP_MASK=self._external_prefix_group_mask is not None,
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
@@ -325,10 +336,12 @@ def _compute_slot_mappings_kernel(
     slot_mappings_stride,
     cp_rank,
     external_prefix_lengths,
+    external_prefix_group_mask,
     external_prefix_stride,
     num_blocks_ptr,
     num_blocks_stride,
     HAS_EXTERNAL_PREFIX: tl.constexpr,
+    HAS_EXTERNAL_PREFIX_GROUP_MASK: tl.constexpr,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
@@ -361,6 +374,10 @@ def _compute_slot_mappings_kernel(
         prefix_length = tl.load(
             external_prefix_lengths + group_id * external_prefix_stride + req_state_idx
         )
+        if HAS_EXTERNAL_PREFIX_GROUP_MASK:
+            prefix_length = tl.where(
+                tl.load(external_prefix_group_mask + group_id), prefix_length, 0
+            )
         native_num_blocks = tl.load(
             num_blocks_ptr + group_id * num_blocks_stride + req_state_idx
         )

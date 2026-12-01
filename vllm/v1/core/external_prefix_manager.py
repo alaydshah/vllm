@@ -3,17 +3,19 @@
 
 """Opt-in allocation adapter using the native cache-group role registry."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.external_prefix import ExternalPrefixCoverage
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupRole,
+    MambaSpec,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import Request
@@ -22,35 +24,65 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
 
-def configure_external_prefix_groups(config: KVCacheConfig) -> KVCacheConfig:
+def configure_external_prefix_groups(
+    config: KVCacheConfig, *, enable_gdn: bool = False
+) -> KVCacheConfig:
     """Explicit experimental opt-in before constructing the KV cache manager.
 
     Returns a copy; default groups and the default manager registration are
     unchanged. Serving must not opt in until a compatible attention reader and
-    worker metadata path are installed. Hybrid and draft groups are unsupported.
+    worker metadata path are installed. Hybrid use requires native GDN align mode.
     """
     if not config.kv_cache_groups or any(
-        type(group.kv_cache_spec) is not FullAttentionSpec
-        or group.role != KVCacheGroupRole.DEFAULT
+        group.role != KVCacheGroupRole.DEFAULT
         or group.is_eagle_group
         or group.host_resident
         for group in config.kv_cache_groups
     ):
         raise ValueError("external prefix requires default full-attention groups")
+    roles = []
+    for group in config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        if type(spec) is FullAttentionSpec:
+            roles.append(KVCacheGroupRole.EXTERNAL_PREFIX)
+        elif (
+            enable_gdn
+            and isinstance(spec, MambaSpec)
+            and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            and spec.mamba_cache_mode == "align"
+            and not spec.num_speculative_blocks
+        ):
+            roles.append(KVCacheGroupRole.EXTERNAL_PREFIX_GDN)
+        else:
+            raise ValueError(
+                "external prefix requires full-attention or opt-in GDN align groups"
+            )
+    if KVCacheGroupRole.EXTERNAL_PREFIX not in roles or (
+        enable_gdn and KVCacheGroupRole.EXTERNAL_PREFIX_GDN not in roles
+    ):
+        raise ValueError("GDN external prefix requires both attention and GDN groups")
     KVCacheSpecRegistry.register_role_manager(
         KVCacheGroupRole.EXTERNAL_PREFIX, ExternalPrefixFullAttentionManager
     )
+    if enable_gdn:
+        KVCacheSpecRegistry.register_role_manager(
+            KVCacheGroupRole.EXTERNAL_PREFIX_GDN, ExternalPrefixGDNManager
+        )
     return replace(
         config,
         kv_cache_groups=[
-            replace(group, role=KVCacheGroupRole.EXTERNAL_PREFIX)
-            for group in config.kv_cache_groups
+            replace(group, role=role)
+            for group, role in zip(config.kv_cache_groups, roles)
         ],
     )
 
 
 def register_external_prefix_coverage(
-    manager: "KVCacheManager", request: Request, num_tokens: int
+    manager: "KVCacheManager",
+    request: Request,
+    num_tokens: int,
+    *,
+    gdn_blocks: Mapping[int, KVCacheBlock] | None = None,
 ) -> None:
     """Register a caller-leased prefix across all groups before admission.
 
@@ -67,19 +99,31 @@ def register_external_prefix_coverage(
     ):
         raise ValueError("unsupported external prefix admission")
     groups = manager.coordinator.single_type_managers
-    if not groups or any(
-        not isinstance(group, ExternalPrefixFullAttentionManager) for group in groups
-    ):
+    gdn_blocks = gdn_blocks or {}
+    if not groups or set(gdn_blocks) != {
+        index
+        for index, group in enumerate(groups)
+        if isinstance(group, ExternalPrefixGDNManager)
+    }:
         raise ValueError("external prefix groups are not configured")
     pending = []
-    for group in groups:
-        assert isinstance(group, ExternalPrefixFullAttentionManager)
-        coverage = ExternalPrefixCoverage(num_tokens, group.block_size)
-        group.validate_external_prefix(request.request_id, coverage)
-        pending.append((group, coverage))
+    checkpoints = []
+    for index, group in enumerate(groups):
+        if isinstance(group, ExternalPrefixFullAttentionManager):
+            coverage = ExternalPrefixCoverage(num_tokens, group.block_size)
+            group.validate_external_prefix(request.request_id, coverage)
+            pending.append((group, coverage))
+        elif isinstance(group, ExternalPrefixGDNManager):
+            block = gdn_blocks[index]
+            group.validate_checkpoint(request.request_id, num_tokens, block)
+            checkpoints.append((group, block))
+        else:
+            raise ValueError("external prefix groups are not configured")
     # Validate every group before mutating any, including heterogeneous sizes.
     for group, coverage in pending:
         group.register_external_prefix(request.request_id, coverage)
+    for group, block in checkpoints:
+        group.external_checkpoints[request.request_id] = (num_tokens, block)
 
 
 def withdraw_external_prefix_coverage(
@@ -91,19 +135,23 @@ def withdraw_external_prefix_coverage(
     be withdrawn; admitted requests must follow the native free lifecycle.
     """
     pending = []
+    entries: dict[str, ExternalPrefixCoverage] | dict[str, tuple[int, KVCacheBlock]]
     for group in manager.coordinator.single_type_managers:
-        if (
-            isinstance(group, ExternalPrefixFullAttentionManager)
-            and request_id in group.external_prefixes
-        ):
+        if isinstance(group, ExternalPrefixFullAttentionManager):
+            entries = group.external_prefixes
+        elif isinstance(group, ExternalPrefixGDNManager):
+            entries = group.external_checkpoints
+        else:
+            continue
+        if request_id in entries:
             if (
-                request_id in group.req_to_blocks
+                group.req_to_blocks.get(request_id)
                 or request_id in group.num_cached_block
             ):
                 raise ValueError("cannot withdraw admitted external coverage")
-            pending.append(group)
-    for group in pending:
-        del group.external_prefixes[request_id]
+            pending.append(entries)
+    for entries in pending:
+        del entries[request_id]
 
 
 class ExternalPrefixFullAttentionManager(FullAttentionManager):
@@ -268,4 +316,129 @@ class ExternalPrefixFullAttentionManager(FullAttentionManager):
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         blocks = super().pop_blocks_for_free(request_id)
         self.external_prefixes.pop(request_id, None)
+        return blocks
+
+
+class ExternalPrefixGDNManager(MambaManager):
+    """Borrow a connector-held checkpoint through the native local-hit path."""
+
+    def __init__(self, kv_cache_spec: MambaSpec, **kwargs) -> None:
+        super().__init__(kv_cache_spec, **kwargs)
+        self.external_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+
+    def validate_checkpoint(
+        self, request_id: str, num_tokens: int, block: KVCacheBlock
+    ) -> None:
+        previous = self.external_checkpoints.get(request_id)
+        if (
+            not self.enable_caching
+            or num_tokens <= 0
+            or num_tokens % self.block_size
+            or block.is_null
+            or block.ref_cnt <= 0
+            or block.block_hash_num_tokens != num_tokens
+            or self.req_to_blocks.get(request_id)
+            or request_id in self.num_cached_block
+            or (previous is not None and previous != (num_tokens, block))
+        ):
+            raise ValueError("external GDN requires a held checkpoint before admission")
+
+    def _checkpoint_blocks(
+        self,
+        request_id: str,
+        blocks: Sequence[KVCacheBlock],
+        local_tokens: int,
+        total_tokens: int,
+    ) -> Sequence[KVCacheBlock]:
+        tokens, block = self.external_checkpoints[request_id]
+        if blocks or local_tokens or total_tokens != tokens:
+            raise ValueError("external GDN checkpoint must cover the entire prefix")
+        return [self._null_block] * (tokens // self.block_size - 1) + [block]
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+    ) -> int:
+        if (
+            request_id in self.external_checkpoints
+            and request_id not in self.num_cached_block
+        ):
+            new_computed_blocks = self._checkpoint_blocks(
+                request_id,
+                new_computed_blocks,
+                num_local_computed_tokens,
+                total_computed_tokens,
+            )
+            num_local_computed_tokens = total_computed_tokens
+        return super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap,
+        )
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        if request_id in self.external_checkpoints:
+            new_computed_blocks = self._checkpoint_blocks(
+                request_id,
+                new_computed_blocks,
+                num_local_computed_tokens,
+                num_external_computed_tokens,
+            )
+            num_local_computed_tokens = num_external_computed_tokens
+            num_external_computed_tokens = 0
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        if request_id not in self.external_checkpoints:
+            super().allocate_external_computed_blocks(
+                request_id, num_local_computed_tokens, num_external_computed_tokens
+            )
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        if request.request_id not in self.external_checkpoints:
+            super().cache_blocks(
+                request,
+                num_tokens,
+                retention_interval,
+                replay_boundaries=replay_boundaries,
+            )
+        # A resumed state depends on reconstructed attention history and cannot
+        # be advertised as an exact native prefix hit.
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        blocks = super().pop_blocks_for_free(request_id)
+        self.external_checkpoints.pop(request_id, None)
         return blocks

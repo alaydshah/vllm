@@ -69,6 +69,7 @@ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroupRole,
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -668,6 +669,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             additional_attn_cg_support=additional_attn_cg_support,
         )
 
+        external_prefix_groups = None
+        if any(
+            group.role == KVCacheGroupRole.EXTERNAL_PREFIX_GDN
+            for group in kv_cache_config.kv_cache_groups
+        ):
+            external_prefix_groups = [
+                group.role == KVCacheGroupRole.EXTERNAL_PREFIX
+                for group in kv_cache_config.kv_cache_groups
+            ]
         self.block_tables = BlockTables(
             block_sizes=block_sizes,
             max_num_reqs=self.max_num_reqs,
@@ -676,6 +686,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             device=self.device,
             kernel_block_sizes=self.kernel_block_sizes,
             slot_mapping_enabled=slot_mapping_enabled,
+            external_prefix_groups=external_prefix_groups,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
@@ -1134,7 +1145,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             new_requests = {
                 req.req_id: req for req in scheduler_output.scheduled_new_reqs
             }
-            groups = [g for group in self.attn_groups for g in group]
+            prefix_groups = getattr(self.block_tables, "external_prefix_groups", None)
+            groups = [
+                g
+                for i, group in enumerate(self.attn_groups)
+                if prefix_groups is None or prefix_groups[i]
+                for g in group
+            ]
             if (
                 self.block_tables.cp_size != 1
                 or not groups

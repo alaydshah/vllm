@@ -1385,6 +1385,7 @@ class KVCacheTensor:
 class KVCacheGroupRole(str, Enum):
     DEFAULT = "default"
     EXTERNAL_PREFIX = "external_prefix"
+    EXTERNAL_PREFIX_GDN = "external_prefix_gdn"
     HISPARSE_SOURCE = "hisparse_source"
     HISPARSE_INDEXER = "hisparse_indexer"
 
