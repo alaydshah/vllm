@@ -40,7 +40,7 @@ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 def setup():
     init_none_hash(sha256)
 
-    def create(num_blocks=12, *, forge=False):
+    def create(num_blocks=12, *, forge=False, block_size=16):
         heads, size, dtype = (
             (4, 256, torch.bfloat16) if forge else (1, 1, torch.float32)
         )
@@ -52,7 +52,7 @@ def setup():
                     KVCacheGroupSpec(
                         ["layer"],
                         FullAttentionSpec(
-                            16, num_kv_heads=heads, head_size=size, dtype=dtype
+                            block_size, num_kv_heads=heads, head_size=size, dtype=dtype
                         ),
                     )
                 ],
@@ -86,7 +86,7 @@ def setup():
         )
         assert isinstance(connector, AgenticKVConnector)
         manager = KVCacheManager(
-            cache, 256, 16, 16, enable_caching=True, log_stats=forge
+            cache, 256, block_size, block_size, enable_caching=True, log_stats=forge
         )
         connector.bind_kv_cache_manager(manager)
         return connector, manager, config, cache
@@ -94,13 +94,13 @@ def setup():
     return create
 
 
-def request(name="A", tokens=None):
+def request(name="A", tokens=None, *, block_size=16):
     return Request(
         name,
         list(range(81)) if tokens is None else tokens,
         SamplingParams(),
         None,
-        block_hasher=get_request_block_hasher(16, sha256),
+        block_hasher=get_request_block_hasher(block_size, sha256),
     )
 
 
@@ -346,14 +346,15 @@ def _forge_planner(device, max_batch, max_seq_len):
     )
 
 
-def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypatch):
+@pytest.mark.parametrize("aiter", [False, True], ids=["triton", "aiter-unified"])
+def test_native_resident_decode_and_cancelled_reader_completion(
+    setup, monkeypatch, aiter
+):
     """A worker-ready history serves growing native decode and survives cancellation."""
     device = _forge_device()
     from tests.v1.core.utils import create_scheduler
     from vllm.agentic_kv.attention.backend import (
-        ForgeAttentionBackend,
-        ForgeAttentionImpl,
-        ForgeMetadataBuilder,
+        register_forge_backend,
     )
     from vllm.agentic_kv.worker import ResidentDecode
     from vllm.distributed.kv_transfer import kv_transfer_state
@@ -362,12 +363,22 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
         unified_attention_with_output,
         unified_kv_cache_update,
     )
+    from vllm.v1.attention.backends import registry
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.states import RequestState
 
-    admission, manager, config, cache_config = setup(3, forge=True)
+    monkeypatch.setattr(registry, "_ATTN_OVERRIDES", {})
+    if aiter:
+        pytest.importorskip("aiter.ops.triton.unified_attention")
+        register_forge_backend(registry.AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
+    else:
+        register_forge_backend()
+    backend = registry.AttentionBackendEnum.CUSTOM.get_class()
+    page = backend.get_preferred_block_size(16)
+
+    admission, manager, config, cache_config = setup(3, forge=True, block_size=page)
     connector = KVConnectorFactory.create_connector(
         config, KVConnectorRole.WORKER, cache_config
     )
@@ -378,15 +389,19 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
         num_blocks=3,
         max_num_batched_tokens=128,
         max_model_len=256,
+        block_size=page,
         skip_tokenizer_init=True,
         use_v2_model_runner=True,
     )
     scheduler.kv_cache_config = cache_config
     scheduler.kv_cache_manager = manager
     scheduler.connector = admission
-    req = request(tokens=list(range(17)))
+    req = request(tokens=list(range(page + 1)), block_size=page)
     descriptor = HistoryDescriptor(
-        "fixed", "bank1", 16, HistoryKey("test-engine", 16, 16, req.block_hashes[0])
+        "fixed",
+        "bank1",
+        page,
+        HistoryKey("test-engine", page, page, req.block_hashes[0]),
     )
     resident = ResidentDecode(
         "test-engine",
@@ -395,7 +410,7 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
         max_entries=2,
     )
     connector.install_resident_decode(resident)
-    packed = {"layer": _constant_history_layer(16, 1, device)}
+    packed = {"layer": _constant_history_layer(page, 1, device)}
     ready = torch.cuda.Event()
     assert not connector.register_resident_history(descriptor, packed, ready)
     assert admission.get_num_new_matched_tokens(req, 0) == (0, False)
@@ -407,7 +422,7 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
     )
     assert admission.get_num_new_matched_tokens(req, 0) == (0, False)
 
-    kv = torch.zeros(3, 4, 16, 512, device=device, dtype=torch.bfloat16)
+    kv = torch.zeros(3, 4, page, 512, device=device, dtype=torch.bfloat16)
     worker = ActiveKVConnector(config, {"layer": kv})
     with override_forward_context(ForwardContext({}, {}, {})):
         registration = worker.no_forward(scheduler.schedule()).kv_connector_output
@@ -418,7 +433,7 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
     scheduler._update_from_kv_xfer_finished(registration)
     assert admission.history_store.resident_bytes == resident.resident_bytes > 0
     assert admission.get_num_new_matched_tokens(
-        request("prefill", list(range(18))), 0
+        request("prefill", list(range(page + 2)), block_size=page), 0
     ) == (0, False)
 
     scheduler.add_request(req)
@@ -428,8 +443,8 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
     (native_block,) = scheduled.scheduled_new_reqs[0].block_ids[0]
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.req_states = RequestState(1, 256, 8, 0, 256, device)
-    runner.block_tables = BlockTables([16], 1, 8, [2], device, [16])
-    runner.attn_groups = [[SimpleNamespace(backend=ForgeAttentionBackend)]]
+    runner.block_tables = BlockTables([page], 1, 8, [2], device, [page])
+    runner.attn_groups = [[SimpleNamespace(backend=backend)]]
     runner.model_state = Mock()
     runner.lora_state = Mock()
     runner.adaptive_verification = runner.pooling_runner = runner.pp_handler = None
@@ -439,14 +454,15 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
     runner.add_requests(scheduled)
     layer = SimpleNamespace(
         layer_name="layer",
-        impl=ForgeAttentionImpl(24, 256, 0.0625, 4, None, None, "auto"),
+        impl=backend.get_impl_cls()(24, 256, 0.0625, 4, None, None, "auto"),
         kv_cache=kv,
         _k_scale=torch.ones((), device=device),
         _v_scale=torch.ones((), device=device),
     )
-    builder = ForgeMetadataBuilder.__new__(ForgeMetadataBuilder)
+    builder_cls = backend.get_builder_cls()
+    builder = builder_cls.__new__(builder_cls)
     query = torch.zeros(1, 24, 256, device=device, dtype=torch.bfloat16)
-    key = torch.zeros(1, 4, 256, device=device, dtype=torch.bfloat16)
+    key = torch.arange(1024, device=device, dtype=torch.bfloat16).view(1, 4, 256)
     completion = torch.cuda.Event()
 
     class ControlledCompletion:
@@ -471,7 +487,7 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
                 num_tokens_after_padding=1,
             )
         )
-        assert slots.item() == native_block * 16 + position - 16
+        assert slots.item() == native_block * page + position - page
         meta = builder.build(
             0,
             SimpleNamespace(
@@ -491,10 +507,10 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
         output = torch.empty_like(query)
         value = torch.full_like(key, value_for_token)
         with override_forward_context(context):
-            if position == 16:
+            if position == page:
                 # A missing or wrong descriptor must not reinterpret the page table.
                 wrong = replace(
-                    descriptor, key=replace(descriptor.key, prefix_tokens=32)
+                    descriptor, key=replace(descriptor.key, prefix_tokens=2 * page)
                 )
                 with pytest.raises(ValueError, match="native prefix lengths"):
                     resident.prepare(["A"], {"A": wrong})
@@ -512,17 +528,17 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
         assert reply.finished_sending is None
         return output, reply
 
-    first, reply = enqueue(scheduled, 16, 18)
+    first, reply = enqueue(scheduled, page, page + 2)
     scheduler.update_from_output(
         scheduled,
-        ModelRunnerOutput(["A"], {"A": 0}, [[17]], kv_connector_output=reply),
+        ModelRunnerOutput(["A"], {"A": 0}, [[page + 1]], kv_connector_output=reply),
     )
     second_step = scheduler.schedule()
     assert second_step.num_scheduled_tokens == {"A": 1}
     assert second_step.kv_connector_metadata.continuing_histories == {"A": descriptor}
     runner.update_requests(second_step)
-    assert runner.req_states.num_computed_tokens_np[0] == 17
-    second, _ = enqueue(second_step, 17, 20, hold_completion=True)
+    assert runner.req_states.num_computed_tokens_np[0] == page + 1
+    second, _ = enqueue(second_step, page + 1, page + 4, hold_completion=True)
     scheduler.finish_requests(["A"], RequestStatus.FINISHED_ABORTED)
     finished = scheduler.schedule()
     runner.finish_requests(finished)
@@ -541,7 +557,8 @@ def test_native_resident_decode_and_cancelled_reader_completion(setup, monkeypat
     assert not scheduler.has_requests()
     torch.testing.assert_close(first, torch.full_like(query, 2), rtol=0, atol=0)
     torch.testing.assert_close(second, torch.full_like(query, 3), rtol=0, atol=0)
-    assert bool((kv[native_block, :, 1, 256:] == 20).all())
+    torch.testing.assert_close(kv[native_block, :, 1, :256], key[0], rtol=0, atol=0)
+    assert bool((kv[native_block, :, 1, 256:] == page + 4).all())
 
 
 def test_forge_planner_reads_distinct_histories_in_mixed_batch():

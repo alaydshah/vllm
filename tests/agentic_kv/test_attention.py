@@ -69,20 +69,36 @@ def test_external_metadata_rejects_prefill_and_preserves_page_table():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU attention kernels")
-def test_forge_dense_prefill_and_decode_use_native_triton():
-    from vllm.agentic_kv.attention.backend import (
-        ForgeAttentionImpl,
-        ForgeMetadataBuilder,
-    )
-    from vllm.config import CUDAGraphMode
+@pytest.mark.parametrize(
+    "dense_backend, block_size", [("TRITON_ATTN", 16), ("ROCM_AITER_UNIFIED_ATTN", 64)]
+)
+def test_forge_dense_prefill_and_decode_use_native_backend(
+    dense_backend, block_size, monkeypatch
+):
+    from vllm.agentic_kv.attention.backend import ForgeMetadata, register_forge_backend
+    from vllm.config import CacheConfig, CUDAGraphMode, set_current_vllm_config
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.model_executor.layers.attention.attention import Attention
+    from vllm.platforms import current_platform
+    from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.attention.backend import CommonAttentionMetadata
-    from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.attention.backends import registry
+
+    if dense_backend == "ROCM_AITER_UNIFIED_ATTN":
+        if not current_platform.is_rocm():
+            pytest.skip("AITER Unified requires ROCm")
+        pytest.importorskip("aiter.ops.triton.unified_attention")
+
+    monkeypatch.setattr(registry, "_ATTN_OVERRIDES", {})
+    native = registry.AttentionBackendEnum[dense_backend].get_class()
+    register_forge_backend(registry.AttentionBackendEnum[dense_backend])
+    backend = registry.AttentionBackendEnum.CUSTOM.get_class()
+    assert backend.get_preferred_block_size(16) == native.get_preferred_block_size(16)
 
     device = torch.device("cuda")
     dtype = torch.bfloat16
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=4, head_size=256, dtype=dtype)
     config = SimpleNamespace(
+        cache_config=CacheConfig(block_size=block_size, cache_dtype="bfloat16"),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}
         ),
@@ -91,21 +107,33 @@ def test_forge_dense_prefill_and_decode_use_native_triton():
             get_num_kv_heads=lambda _: 4,
             get_head_size=lambda: 256,
             rswa_window=None,
+            is_mm_prefix_lm=False,
         ),
         parallel_config=None,
     )
-    builder = ForgeMetadataBuilder(spec, [], config, device)
-    impl = ForgeAttentionImpl(24, 256, 0.0625, 4, None, None, "auto")
-    layer = SimpleNamespace(
-        _k_scale=torch.ones((), device=device), _v_scale=torch.ones((), device=device)
-    )
-    cache = torch.zeros((2, 4, 16, 512), device=device, dtype=dtype)
+    with set_current_vllm_config(config), set_default_torch_dtype(dtype):
+        layer = Attention(
+            24,
+            256,
+            0.0625,
+            num_kv_heads=4,
+            prefix="layer",
+            cache_config=config.cache_config,
+            attn_backend=backend,
+        ).to(device)
+    spec = layer.get_kv_cache_spec(config)
+    builder = backend.get_builder_cls()(spec, ["layer"], config, device)
+    stock_builder = native.get_builder_cls()(spec, ["layer"], config, device)
+    assert isinstance(layer.impl, native.get_impl_cls())
+    layer.kv_cache = torch.zeros((2, 4, block_size, 512), device=device, dtype=dtype)
     table = torch.tensor([[1]], device=device, dtype=torch.int32)
 
     def forward(position, values, prefix_lengths):
         n = len(values)
         start = torch.tensor([0, n], dtype=torch.int32)
-        slots = torch.arange(16 + position, 16 + position + n, device=device)
+        slots = torch.arange(
+            block_size + position, block_size + position + n, device=device
+        )
         common = CommonAttentionMetadata(
             query_start_loc=start.to(device),
             query_start_loc_cpu=start,
@@ -119,14 +147,23 @@ def test_forge_dense_prefill_and_decode_use_native_triton():
             external_prefix_lengths=prefix_lengths,
         )
         metadata = builder.build(0, common)
-        assert isinstance(metadata, TritonAttentionMetadata)
+        assert not isinstance(metadata, ForgeMetadata)
+        stock_metadata = stock_builder.build(0, common)
+        assert type(metadata) is type(stock_metadata)
         query = torch.zeros((n, 24, 256), device=device, dtype=dtype)
         key = torch.zeros((n, 4, 256), device=device, dtype=dtype)
         value = torch.tensor(values, device=device, dtype=dtype).view(n, 1, 1)
         value = value.expand_as(key).contiguous()
-        output = torch.empty_like(query)
-        impl.do_kv_cache_update(layer, key, value, cache, slots)
-        return impl.forward(layer, query, key, value, cache, metadata, output)
+        with override_forward_context(
+            ForwardContext({"layer": layer}, {"layer": metadata}, {"layer": slots})
+        ):
+            output = layer(query, key, value).view_as(query)
+        stock = torch.empty_like(query)
+        native.get_impl_cls().forward(
+            layer.impl, layer, query, key, value, layer.kv_cache, stock_metadata, stock
+        )
+        torch.testing.assert_close(output, stock, rtol=0, atol=0)
+        return output
 
     # Zero Q/K gives uniform causal attention over the values written so far.
     prefill = forward(0, [2, 4], None)
@@ -149,6 +186,8 @@ def test_custom_backend_registration_and_unbound_reader_fail_closed(monkeypatch)
     monkeypatch.setattr(registry, "_ATTN_OVERRIDES", {})
     register_forge_backend()
     assert registry.AttentionBackendEnum.CUSTOM.get_class() is ForgeAttentionBackend
+    with pytest.raises(ValueError, match="ROCM_ATTN KV layout"):
+        register_forge_backend(registry.AttentionBackendEnum.ROCM_ATTN)
     assert not ForgeAttentionBackend.supports_dtype(torch.float16)
     assert not ForgeAttentionBackend.supports_kv_cache_dtype("fp8")
     assert not ForgeAttentionBackend.supports_head_size(128)

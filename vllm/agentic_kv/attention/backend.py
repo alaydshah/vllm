@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Native Triton for dense batches and Forge for external-prefix decode."""
+"""Native packed-page attention with Forge for external-prefix decode."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -12,21 +12,29 @@ from vllm.agentic_kv.attention.forge import DecodeWorkspace, paged_decode
 from vllm.agentic_kv.statistics.buffers import StatisticsBuffers
 from vllm.agentic_kv.statistics.forge import ForgeReductionKernel
 from vllm.config.cache import CacheDType
+from vllm.platforms import current_platform
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
+    AttentionImpl,
     AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
+from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+    RocmAiterUnifiedAttentionBackend,
+    RocmAiterUnifiedAttentionImpl,
+    RocmAiterUnifiedAttentionMetadataBuilder,
+)
+from vllm.v1.attention.backends.rocm_attn import RocmAttentionMetadata
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionImpl,
     TritonAttentionMetadata,
     TritonAttentionMetadataBuilder,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -42,11 +50,16 @@ class ForgeMetadata:
     external_prefix_lengths: tuple[int, ...] | None = None
 
 
-class ForgeMetadataBuilder(
-    AttentionMetadataBuilder[ForgeMetadata | TritonAttentionMetadata]
-):
+_DenseMetadata = TritonAttentionMetadata | RocmAttentionMetadata
+
+
+class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetadata]):
     # Kernel replay is validated separately. Native capture/job binding is pending.
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
+    _native_builder: ClassVar[
+        type[TritonAttentionMetadataBuilder]
+        | type[RocmAiterUnifiedAttentionMetadataBuilder]
+    ] = TritonAttentionMetadataBuilder
 
     def __init__(
         self,
@@ -57,7 +70,7 @@ class ForgeMetadataBuilder(
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         assert isinstance(kv_cache_spec, AttentionSpec)
-        self._dense = TritonAttentionMetadataBuilder(
+        self._dense = self._native_builder(
             kv_cache_spec, layer_names, vllm_config, device
         )
 
@@ -66,7 +79,7 @@ class ForgeMetadataBuilder(
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
-    ) -> ForgeMetadata | TritonAttentionMetadata:
+    ) -> ForgeMetadata | _DenseMetadata:
         common = common_attn_metadata
         if common_prefix_len:
             raise NotImplementedError(
@@ -96,6 +109,10 @@ class ForgeMetadataBuilder(
         )
 
 
+class ForgeAiterMetadataBuilder(ForgeMetadataBuilder):
+    _native_builder = RocmAiterUnifiedAttentionMetadataBuilder
+
+
 FORGE_DECODE_BINDINGS = "agentic_kv_forge_decode_bindings"
 
 
@@ -116,8 +133,8 @@ class DecodeBinding:
     layer_index: int = 0
 
 
-class ForgeAttentionImpl(TritonAttentionImpl):
-    """Use the native cache writer and select the reader by metadata type."""
+class _ForgeAttentionImpl(AttentionImpl):
+    """Dispatch before the native implementation in the inheritance order."""
 
     supports_dense_mha_prefill: ClassVar[bool] = False
 
@@ -130,15 +147,15 @@ class ForgeAttentionImpl(TritonAttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: ForgeMetadata | TritonAttentionMetadata,
+        attn_metadata: ForgeMetadata | _DenseMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if attn_metadata is None:
             return output.fill_(0)
-        if isinstance(attn_metadata, TritonAttentionMetadata):
-            return super().forward(
+        if not isinstance(attn_metadata, ForgeMetadata):
+            return super().forward(  # type: ignore[safe-super]
                 layer,
                 query,
                 key,
@@ -163,6 +180,7 @@ class ForgeAttentionImpl(TritonAttentionImpl):
                 binding = bindings.get(layer.layer_name)
         if binding is None:
             raise RuntimeError("Forge worker must bind a validated decode payload")
+        assert isinstance(self, (TritonAttentionImpl, RocmAiterUnifiedAttentionImpl))
         if (
             self.num_heads != 24
             or self.num_kv_heads != 4
@@ -173,8 +191,10 @@ class ForgeAttentionImpl(TritonAttentionImpl):
             or self.sliding_window != (-1, -1)
             or self.logits_soft_cap != 0
             or self.kv_sharing_target_layer_name is not None
-            or self.use_alibi_sqrt
-            or self.chunk_lookback != -1
+            or (
+                isinstance(self, TritonAttentionImpl)
+                and (self.use_alibi_sqrt or self.chunk_lookback != -1)
+            )
             or self.sinks is not None
             or self.attn_type != AttentionType.DECODER
             or output_scale is not None
@@ -202,6 +222,14 @@ class ForgeAttentionImpl(TritonAttentionImpl):
         return output
 
 
+class ForgeAttentionImpl(_ForgeAttentionImpl, TritonAttentionImpl):
+    """Forge over the native Triton writer and dense reader."""
+
+
+class ForgeAiterAttentionImpl(_ForgeAttentionImpl, RocmAiterUnifiedAttentionImpl):
+    """Forge over the native AITER Unified writer and dense reader."""
+
+
 class ForgeAttentionBackend(AttentionBackend):
     forward_includes_kv_cache_update = False
     supports_external_prefix = True
@@ -214,10 +242,10 @@ class ForgeAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_name() -> str:
-        return "AGENTIC_FORGE"
+        return AttentionBackendEnum.CUSTOM.name
 
     @staticmethod
-    def get_impl_cls() -> type[ForgeAttentionImpl]:
+    def get_impl_cls() -> type[_ForgeAttentionImpl]:
         return ForgeAttentionImpl
 
     @staticmethod
@@ -233,9 +261,41 @@ class ForgeAttentionBackend(AttentionBackend):
         return attn_type == AttentionType.DECODER
 
 
-def register_forge_backend() -> None:
+class ForgeAiterAttentionBackend(ForgeAttentionBackend):
+    @staticmethod
+    def get_impl_cls() -> type[ForgeAiterAttentionImpl]:
+        return ForgeAiterAttentionImpl
+
+    @staticmethod
+    def get_builder_cls() -> type[ForgeAiterMetadataBuilder]:
+        return ForgeAiterMetadataBuilder
+
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        return RocmAiterUnifiedAttentionBackend.get_preferred_block_size(
+            default_block_size
+        )
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return RocmAiterUnifiedAttentionBackend.supported_kv_cache_layouts()
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        return RocmAiterUnifiedAttentionBackend.customize_spec(spec)
+
+
+def register_forge_backend(
+    dense_backend: AttentionBackendEnum = AttentionBackendEnum.TRITON_ATTN,
+) -> None:
     """Explicit opt-in through the native CUSTOM registry; no import side effects."""
-    register_backend(
-        AttentionBackendEnum.CUSTOM,
-        "vllm.agentic_kv.attention.backend.ForgeAttentionBackend",
-    )
+    backend: type[ForgeAttentionBackend]
+    if dense_backend == AttentionBackendEnum.TRITON_ATTN:
+        backend = ForgeAttentionBackend
+    elif dense_backend == AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN:
+        if not current_platform.is_rocm():
+            raise ValueError("Forge AITER Unified requires ROCm")
+        backend = ForgeAiterAttentionBackend
+    else:
+        raise ValueError(f"Forge does not support the {dense_backend.name} KV layout")
+    register_backend(AttentionBackendEnum.CUSTOM, ".".join(backend.full_cls_name()))
