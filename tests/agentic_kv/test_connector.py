@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import FrozenInstanceError, replace
+from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -41,7 +44,13 @@ def setup():
     init_none_hash(sha256)
 
     def create(
-        num_blocks=12, *, forge=False, block_size=16, max_num_seqs=1, prefill_queries=1
+        num_blocks=12,
+        *,
+        forge=False,
+        block_size=16,
+        max_num_seqs=1,
+        prefill_queries=1,
+        save_tokens=0,
     ):
         heads, size, dtype = (
             (4, 256, torch.bfloat16) if forge else (1, 1, torch.float32)
@@ -73,6 +82,8 @@ def setup():
                     "history_max_entries": 3,
                     "experimental_resident_decode": forge,
                     "resident_prefill_max_queries": prefill_queries,
+                    "resident_save_max_tokens": save_tokens,
+                    "resident_save_candidate_bytes": 13_000 if save_tokens else 0,
                 },
             ),
             use_v2_model_runner=True,
@@ -349,6 +360,268 @@ def _forge_planner(device, max_batch, max_seq_len):
         max_seq_len=max_seq_len,
         copy_slots=2,
     )
+
+
+@pytest.mark.parametrize("reject", [False, True], ids=["publish", "reject"])
+def test_native_finish_saves_pages_and_returning_turn_reads_history(
+    setup, monkeypatch, reject
+):
+    device = _forge_device()
+    pytest.importorskip("aiter.ops.triton.unified_attention")
+    from tests.v1.core.utils import create_scheduler
+    from vllm.agentic_kv.attention.backend import (
+        ForgeAiterAttentionImpl,
+        ForgeAiterMetadataBuilder,
+    )
+    from vllm.agentic_kv.save_codec import FrozenAnchorCodec
+    from vllm.agentic_kv.worker import ResidentDecode
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.v1.attention.backends.rocm_attn import RocmAttentionMetadata
+    from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
+    page = 64
+    admission, manager, config, cache_config = setup(
+        5, forge=True, block_size=page, save_tokens=2 * page
+    )
+    connector = KVConnectorFactory.create_connector(
+        config, KVConnectorRole.WORKER, cache_config
+    )
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", connector)
+    scheduler = create_scheduler(
+        max_num_seqs=1,
+        num_blocks=5,
+        max_num_batched_tokens=128,
+        max_model_len=256,
+        block_size=page,
+        skip_tokenizer_init=True,
+        use_v2_model_runner=True,
+        enable_prefix_caching=True,
+    )
+    scheduler.kv_cache_config = cache_config
+    scheduler.kv_cache_manager = manager
+    scheduler.connector = admission
+    planner = _forge_planner(device, 1, 256)
+    score_scale = 0.0625 * 1.4426950408889634
+    planner.rotary[:, :64].view(-1, 16, 4)[::2, :, :2] = score_scale
+    planner.rotary[:, :64].view(-1, 16, 4)[1::2, :, 2:] = score_scale
+    planner.rotary[:, 64:66] = score_scale
+    resident = ResidentDecode(
+        "test-engine", planner, capacity_bytes=16_000, max_entries=2
+    )
+    connector.install_resident_decode(resident)
+    cache = torch.zeros(5, 4, page, 512, device=device, dtype=torch.bfloat16)
+    worker = ActiveKVConnector(config, {"layer": cache})
+    key_anchor = torch.zeros(4, 256, device=device)
+    key_anchor[:, 0] = 1
+    key_anchor[:, 75] = -1
+    value_anchor = torch.ones_like(key_anchor)
+    started, release = Event(), Event()
+
+    class GatedCodec(FrozenAnchorCodec):
+        def encode(self, job, caches):
+            started.set()
+            assert release.wait(20), "test did not release the save"
+            return super().encode(job, caches)
+
+    connector.install_async_save(
+        GatedCodec(
+            {"layer": (key_anchor, value_anchor)},
+            planner.rotary,
+            page,
+            max_relative_error=0.01,
+        )
+    )
+    layer = SimpleNamespace(
+        layer_name="layer",
+        impl=ForgeAiterAttentionImpl(24, 256, 0.0625, 4, None, None, "auto"),
+        kv_cache=cache,
+        _k_scale=torch.ones((), device=device),
+        _v_scale=torch.ones((), device=device),
+    )
+
+    def idle(step):
+        with override_forward_context(ForwardContext({}, {}, {})):
+            return worker.no_forward(step).kv_connector_output
+
+    def returning(name):
+        return request(name, list(range(page)) + [200], block_size=page)
+
+    try:
+        first = Request(
+            "first",
+            list(range(page + 1)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=get_request_block_hasher(page, sha256),
+        )
+        scheduler.add_request(first)
+        prefill = scheduler.schedule()
+        source, tail = prefill.scheduled_new_reqs[0].block_ids[0]
+        slots = torch.tensor(
+            [*range(source * page, (source + 1) * page), tail * page], device=device
+        )
+        keys = key_anchor.expand(page + 1, -1, -1).clone().to(cache.dtype)
+        keys[1::2, :, 0] = 0
+        keys[1::2, :, 32] = 1
+        values = value_anchor.expand_as(keys).clone().to(cache.dtype)
+        values[1::2] *= 3
+        if reject:
+            values[0, :, 3] = 32
+        layer.impl.do_kv_cache_update(layer, keys, values, cache, slots)
+        outputs = scheduler.update_from_output(
+            prefill, ModelRunnerOutput(["first"], {"first": 0}, [[201]])
+        )
+        assert outputs[0].outputs[0].finish_reason is not None
+        assert first.is_finished() and first not in scheduler.running
+        block = manager.block_pool.blocks[source]
+        assert block.ref_cnt == 1
+        assert admission.history_store.reserved_bytes == 13_000
+
+        save_step = scheduler.schedule()
+        assert save_step.total_num_scheduled_tokens == 0
+        job = save_step.kv_connector_metadata.save_job
+        assert job.block_ids == (source,)
+        assert job.descriptor.key.prefix_tokens == page
+        wire = MsgpackEncoder().encode(save_step.kv_connector_metadata)
+        save_step.kv_connector_metadata = MsgpackDecoder(AgenticKVMetadata).decode(wire)
+        assert save_step.kv_connector_metadata.save_job == job
+        assert idle(save_step) is None
+        assert started.wait(10)
+        assert admission.history_store.resident_bytes == 0
+        assert "first" in scheduler.requests
+
+        early = returning("early")
+        scheduler.add_request(early)
+        early_step = scheduler.schedule()
+        assert early_step.num_scheduled_tokens == {"early": 1}
+        early_source, early_suffix = early_step.scheduled_new_reqs[0].block_ids[0]
+        assert early_source == source
+        assert not early_step.kv_connector_metadata.histories
+        assert block.ref_cnt == 2
+        early_slot = torch.tensor([early_suffix * page], device=device)
+        early_meta = RocmAttentionMetadata(
+            num_actual_tokens=1,
+            max_query_len=1,
+            query_start_loc=torch.tensor([0, 1], device=device, dtype=torch.int32),
+            max_seq_len=page + 1,
+            seq_lens=torch.tensor([page + 1], device=device, dtype=torch.int32),
+            block_table=torch.tensor(
+                [[source, early_suffix]], device=device, dtype=torch.int32
+            ),
+            slot_mapping=early_slot,
+            use_cascade=False,
+            common_prefix_len=0,
+            cu_prefix_query_lens=None,
+            prefix_kv_lens=None,
+            suffix_kv_lens=None,
+        )
+        early_query = torch.zeros(1, 24, 256, device=device, dtype=cache.dtype)
+        early_output = torch.empty_like(early_query)
+        with override_forward_context(
+            ForwardContext(
+                {"layer": layer}, {"layer": early_meta}, {"layer": early_slot}
+            )
+        ):
+            worker.pre_forward(early_step, request_ids=["early"])
+            layer.impl.do_kv_cache_update(
+                layer, keys[-1:], values[-1:], cache, early_slot
+            )
+            layer.impl.forward(
+                layer,
+                early_query,
+                keys[-1:],
+                values[-1:],
+                cache,
+                early_meta,
+                early_output,
+            )
+            worker.finish_forward()
+            assert not worker.post_forward(early_step.finished_req_ids).finished_sending
+        torch.testing.assert_close(
+            early_output[..., 0],
+            torch.full_like(early_output[..., 0], (2 * page + 1) / (page + 1)),
+            rtol=0.01,
+            atol=0.01,
+        )
+        scheduler.finish_requests(["early"], RequestStatus.FINISHED_ABORTED)
+        assert block.ref_cnt == 1
+        assert idle(scheduler.schedule()) is None
+
+        release.set()
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            completion = idle(scheduler.schedule())
+            if completion is not None and completion.finished_sending:
+                break
+            sleep(0.01)
+        else:
+            pytest.fail("worker did not acknowledge the async save")
+        assert completion.finished_sending == {"first"}
+        scheduler._update_from_kv_xfer_finished(completion)
+        assert "first" not in scheduler.requests
+        assert block.ref_cnt == 0
+        assert admission.history_store.reserved_bytes == 0
+        assert manager.reset_prefix_cache()
+        # The return must read the published history even after native reuse.
+        cache[source].fill_(float("nan"))
+        scheduler.add_request(returning("return"))
+        resumed = scheduler.schedule()
+        if reject:
+            assert (
+                resident.resident_bytes == admission.history_store.resident_bytes == 0
+            )
+            assert not resumed.kv_connector_metadata.histories
+            assert resumed.num_scheduled_tokens == {"return": page + 1}
+            return
+
+        assert (
+            admission.history_store.resident_bytes == resident.resident_bytes == 12_424
+        )
+        assert resumed.kv_connector_metadata.histories == {"return": job.descriptor}
+        assert resumed.num_scheduled_tokens == {"return": 1}
+        (suffix,) = resumed.scheduled_new_reqs[0].block_ids[0]
+        slot = torch.tensor([suffix * page], device=device)
+        meta = ForgeAiterMetadataBuilder.__new__(ForgeAiterMetadataBuilder).build(
+            0,
+            SimpleNamespace(
+                causal=True,
+                max_query_len=1,
+                num_reqs=1,
+                num_actual_tokens=1,
+                block_table_tensor=torch.tensor(
+                    [[suffix]], device=device, dtype=torch.int32
+                ),
+                slot_mapping=slot,
+                seq_lens_cpu_upper_bound=torch.tensor([page + 1]),
+                external_prefix_lengths=np.array([page]),
+            ),
+        )
+        query = torch.ones(1, 24, 256, device=device, dtype=cache.dtype)
+        query[..., 32] = 3
+        suffix_key = torch.zeros_like(keys[-1:])
+        suffix_value = torch.full_like(suffix_key, 7)
+        output = torch.empty_like(query)
+        with override_forward_context(
+            ForwardContext({"layer": layer}, {"layer": meta}, {"layer": slot})
+        ):
+            worker.pre_forward(resumed, request_ids=["return"])
+            layer.impl.do_kv_cache_update(layer, suffix_key, suffix_value, cache, slot)
+            layer.impl.forward(
+                layer, query, suffix_key, suffix_value, cache, meta, output
+            )
+            worker.finish_forward()
+            worker.post_forward(set())
+        dense_keys = torch.cat((keys[:page], suffix_key)).float()
+        dense_values = torch.cat((values[:page], suffix_value)).float()
+        scores = torch.einsum("hqd,thd->hqt", query.view(4, 6, 256).float(), dense_keys)
+        expected = torch.einsum("hqt,thd->hqd", (scores / 16).softmax(-1), dense_values)
+        torch.testing.assert_close(
+            output, expected.reshape_as(output).to(output.dtype), rtol=0.01, atol=0.01
+        )
+    finally:
+        release.set()
+        connector.shutdown()
 
 
 @pytest.mark.parametrize("aiter", [False, True], ids=["triton", "aiter-unified"])
