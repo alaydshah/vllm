@@ -16,6 +16,7 @@ from vllm.agentic_kv.attention.forge import (
     DecodeWorkspace,
     PagedDecodePlan,
 )
+from vllm.agentic_kv.memory import ForgeCapacity
 
 _HEADS = 4
 _TILE = 72
@@ -125,8 +126,9 @@ class ForgeBatchPlanner:
         self.copy_slots = copy_slots
         self.stream = torch.cuda.current_stream(self.device)
         splits = (max_seq_len + _TILE - 1) // _TILE
-        max_jobs = max_batch * _HEADS * splits
-        words = len(self.layers) * (max_batch * _HEADS * 18 + max_jobs * 8)
+        capacity = ForgeCapacity(max_batch, max_seq_len, len(self.layers))
+        max_jobs = capacity.jobs
+        words = capacity.metadata_words
         self._gpu = torch.empty(words, dtype=torch.int64, device=self.device)
         self._copies = [
             torch.empty(words, dtype=torch.int64, pin_memory=True)

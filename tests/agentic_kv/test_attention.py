@@ -10,6 +10,25 @@ import torch
 from vllm.agentic_kv.attention.forge import DecodeWorkspace, PagedDecodePlan
 
 
+@pytest.mark.parametrize("queries,sequence,layers", [(1, 72, 1), (3, 145, 2)])
+def test_capacity_budget_matches_the_allocated_buffers(queries, sequence, layers):
+    """Startup accounting must follow the actual scratch and metadata layout."""
+    from vllm.agentic_kv.attention.forge import DecodeScratch
+    from vllm.agentic_kv.memory import ForgeCapacity
+
+    capacity = ForgeCapacity(queries, sequence, layers)
+    scratch = DecodeScratch.allocate(queries, capacity.jobs, 1, torch.device("cpu"))
+    buffers = [
+        scratch.partial,
+        scratch.ml,
+        scratch.summary,
+        scratch.scores,
+        torch.empty(capacity.metadata_words, dtype=torch.int64),
+        torch.empty((queries, 2), dtype=torch.int64),
+    ]
+    assert capacity.gpu_bytes == sum(t.numel() * t.element_size() for t in buffers)
+
+
 def test_workspace_reserves_scores_only_when_collection_is_enabled():
     """Unsampled operation must not reserve a full context-sized score export."""
     plan = PagedDecodePlan(

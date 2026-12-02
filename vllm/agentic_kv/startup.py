@@ -18,6 +18,7 @@ logger = init_logger(__name__)
 
 def prepare_backend(config: "VllmConfig") -> None:
     from vllm.agentic_kv.attention.backend import register_forge_backend
+    from vllm.agentic_kv.memory import bank_memory_plan
     from vllm.platforms import current_platform
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -40,6 +41,7 @@ def prepare_backend(config: "VllmConfig") -> None:
             "Agentic KV startup requires ROCm, v2 eager, CUSTOM attention, native "
             "prefix caching and text-only BF16 attention with 24 Q / 4 KV heads of 256"
         )
+    bank_memory_plan(config)
     register_forge_backend(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
 
 
@@ -64,6 +66,17 @@ def install_worker(
     extra = connector._kv_transfer_config.kv_connector_extra_config
     layer_names = tuple(caches)
     page = caches[layer_names[0]].shape[-2]
+    from vllm.agentic_kv.memory import bank_memory_plan
+
+    memory = bank_memory_plan(config)
+    assert memory is not None
+    memory.validate_layout(len(layer_names), page)
+    logger.info(
+        "Agentic KV reservation: total=%d workspace=%d history=%d bytes",
+        memory.reserved_bytes,
+        memory.workspace_bytes,
+        memory.history_bytes,
+    )
     device = caches[layer_names[0]].device
     codec_name = extra.get("resident_save_codec", "residual_only")
     if codec_name == "append_only":

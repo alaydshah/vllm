@@ -108,13 +108,14 @@ class DecodeScratch:
     def allocate(
         cls, batch: int, jobs: int, score_stride: int, device: torch.device
     ) -> "DecodeScratch":
+        from vllm.agentic_kv.memory import scratch_shapes
+
+        partial, ml, summary, scores = scratch_shapes(batch, jobs, score_stride)
         return cls(
-            torch.empty((jobs, 6, 256), dtype=torch.float16, device=device),
-            torch.empty((jobs, 6, 2), dtype=torch.float32, device=device),
-            torch.empty((batch * 24, 18), dtype=torch.float32, device=device),
-            torch.empty(
-                (batch * 4, score_stride, 8), dtype=torch.float32, device=device
-            ),
+            torch.empty(partial, dtype=torch.float16, device=device),
+            torch.empty(ml, dtype=torch.float32, device=device),
+            torch.empty(summary, dtype=torch.float32, device=device),
+            torch.empty(scores, dtype=torch.float32, device=device),
         )
 
 

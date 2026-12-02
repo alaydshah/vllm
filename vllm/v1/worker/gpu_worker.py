@@ -565,10 +565,8 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            return reserve_mm_ipc_gpu_memory(
+            return self._reserve_kv_cache_memory(
                 kv_cache_memory_bytes,
-                self.model_config.multimodal_config,
-                getattr(self.parallel_config, "_api_process_count", 1),
             )
 
         # Execute a forward pass with dummy inputs to profile the memory usage
@@ -689,11 +687,37 @@ class Worker(WorkerBase):
                     suggested_util,
                 )
 
-        return reserve_mm_ipc_gpu_memory(
+        return self._reserve_kv_cache_memory(
             int(self.available_kv_cache_memory_bytes),
+        )
+
+    def _reserve_kv_cache_memory(self, available: int) -> int:
+        available = reserve_mm_ipc_gpu_memory(
+            available,
             self.model_config.multimodal_config,
             getattr(self.parallel_config, "_api_process_count", 1),
         )
+        transfer = self.vllm_config.kv_transfer_config
+        reserved = 0
+        if transfer is not None and transfer.is_kv_transfer_instance:
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
+            )
+
+            connector_cls = KVConnectorFactory.get_connector_class(transfer)
+            reserved = connector_cls.get_kv_cache_memory_reservation(self.vllm_config)
+        if type(reserved) is int and reserved == 0:
+            return available
+        if type(reserved) is not int or not 0 < reserved < available:
+            raise ValueError("connector GPU reservation must fit within the KV budget")
+        if reserved:
+            logger.info(
+                "KV budget: total=%d connector=%d native=%d bytes",
+                available,
+                reserved,
+                available - reserved,
+            )
+        return available - reserved
 
     def get_kv_connector_handshake_metadata(
         self,

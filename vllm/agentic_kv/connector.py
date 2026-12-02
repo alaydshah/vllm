@@ -83,6 +83,13 @@ class _Admission:
 
 class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
+    def get_kv_cache_memory_reservation(cls, vllm_config: "VllmConfig") -> int:
+        from vllm.agentic_kv.memory import bank_memory_plan
+
+        plan = bank_memory_plan(vllm_config)
+        return plan.reserved_bytes if plan is not None else 0
+
+    @classmethod
     def prepare_model_load(cls, vllm_config: "VllmConfig") -> None:
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
@@ -161,8 +168,12 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "history_namespace must identify this engine/configuration"
             )
+        from vllm.agentic_kv.memory import bank_memory_plan
+
+        plan = bank_memory_plan(vllm_config)
         self.history_store = HistoryStore(
-            extra["history_capacity_bytes"], extra["history_max_entries"]
+            plan.history_bytes if plan is not None else extra["history_capacity_bytes"],
+            extra["history_max_entries"],
         )
         self._admissions: dict[str, _Admission] = {}
         self._awaiting_completion: set[str] = set()

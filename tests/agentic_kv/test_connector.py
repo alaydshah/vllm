@@ -41,6 +41,77 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 
+def _budget_config(**extra):
+    model = SimpleNamespace(
+        max_model_len=65536,
+        multimodal_config=None,
+        get_num_layers_by_block_type=lambda *_: 16,
+    )
+    return SimpleNamespace(
+        model_config=model,
+        parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=21 << 30),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=832),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="AgenticKVConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "experimental_startup": True,
+                "bank_memory_bytes": 15 << 30,
+                "resident_prefill_max_queries": 65536,
+                **extra,
+            },
+        ),
+    )
+
+
+def test_bank_budget_derives_history_after_workspace_and_rejects_overcommit():
+    from vllm.agentic_kv.memory import bank_memory_plan
+
+    plan = bank_memory_plan(_budget_config())
+    assert plan.history_bytes + plan.workspace_bytes == 15 << 30
+    assert plan.capacity.queries == 832
+    plan.validate_layout(16, 832)
+    with pytest.raises(ValueError, match="geometry"):
+        plan.validate_layout(16, 4096)
+    large_bank = bank_memory_plan(_budget_config(resident_bank_max_anchors=4096))
+    with pytest.raises(ValueError, match="geometry"):
+        large_bank.validate_layout(16, 832)
+    with pytest.raises(ValueError, match="history bytes"):
+        bank_memory_plan(_budget_config(history_capacity_bytes=4 << 30))
+
+
+@pytest.mark.parametrize("reservation", [None, True, -1, 21 << 30])
+def test_invalid_bank_reservation_fails_at_startup(reservation):
+    from vllm.agentic_kv.memory import bank_memory_plan
+
+    with pytest.raises(ValueError, match="bank_memory_bytes"):
+        bank_memory_plan(_budget_config(bank_memory_bytes=reservation))
+
+
+def test_native_memory_sizing_subtracts_once_without_mutating_user_budget(monkeypatch):
+    from vllm.v1.worker import gpu_worker
+
+    config = _budget_config()
+    worker = SimpleNamespace(
+        vllm_config=config,
+        cache_config=config.cache_config,
+        model_config=config.model_config,
+        parallel_config=config.parallel_config,
+        init_snapshot=SimpleNamespace(free_memory=288 << 30),
+        model_runner=SimpleNamespace(profile_run=Mock()),
+    )
+    worker._reserve_kv_cache_memory = lambda available: (
+        gpu_worker.Worker._reserve_kv_cache_memory(worker, available)
+    )
+    monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
+    for _ in range(2):
+        assert gpu_worker.Worker.determine_available_memory(worker) == 6 << 30
+        assert config.cache_config.kv_cache_memory_bytes == 21 << 30
+    config.kv_transfer_config = None
+    assert gpu_worker.Worker.determine_available_memory(worker) == 21 << 30
+
+
 @pytest.fixture
 def setup():
     init_none_hash(sha256)

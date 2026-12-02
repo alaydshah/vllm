@@ -195,6 +195,11 @@ class KVConnectorBase_V1(ABC):
     """
 
     @classmethod
+    def get_kv_cache_memory_reservation(cls, vllm_config: "VllmConfig") -> int:
+        """GPU bytes reserved inside the KV budget before native page sizing."""
+        return 0
+
+    @classmethod
     def prepare_model_load(cls, vllm_config: "VllmConfig") -> None:
         """Register optional model backends before a worker loads weights."""
         return
