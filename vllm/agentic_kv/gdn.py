@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Keep a bounded set of native GDN checkpoints resident in the block pool."""
+"""Retain native GDN checkpoints while their paired attention saves are pending."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -28,7 +28,7 @@ class GDNCheckpoint:
 
 
 class ResidentGDN:
-    """Pin native boundary offers until a matching attention save is published."""
+    """Capture native boundary offers and resolve published ones by cache identity."""
 
     def __init__(
         self,
@@ -41,19 +41,16 @@ class ResidentGDN:
         if capacity * len(groups) >= pool.num_gpu_blocks - 1:
             raise ValueError("GDN checkpoint capacity exhausts the native KV pool")
         self.pool = pool
+        self.group_ids = list(groups)
         self.groups = frozenset(groups)
         self.capacity = capacity
         self.alignment = alignment
         self.max_tokens = max_tokens
         self.captured: dict[str, GDNCheckpoint] = {}
-        self.published: dict[str, GDNCheckpoint] = {}
 
     def capture(self, request_id: str, offers: list[tuple[int, int, int]]) -> None:
         previous = self.captured.get(request_id)
-        if (
-            previous is None
-            and len(self.captured) + len(self.published) >= self.capacity
-        ):
+        if previous is None and len(self.captured) >= self.capacity:
             return
         candidates: dict[int, dict[int, KVCacheBlock]] = {}
         for group, block_id, tokens in offers:
@@ -82,11 +79,13 @@ class ResidentGDN:
         if (checkpoint := self.captured.pop(request_id, None)) is not None:
             self.pool.free_blocks(checkpoint.blocks.values())
 
-    def publish(self, request_id: str, entry_id: str) -> None:
-        self.published[entry_id] = self.captured.pop(request_id)
+    def lookup(self, tokens: int, prefix_hash: bytes) -> GDNCheckpoint | None:
+        blocks = self.pool.get_cached_block(BlockHash(prefix_hash), self.group_ids)
+        if blocks is None:
+            return None
+        checkpoint = GDNCheckpoint(tokens, dict(zip(self.group_ids, blocks)))
+        return checkpoint if checkpoint.matches(prefix_hash) else None
 
     def close(self) -> None:
-        for checkpoints in (self.captured, self.published):
-            for checkpoint in checkpoints.values():
-                self.pool.free_blocks(checkpoint.blocks.values())
-            checkpoints.clear()
+        for request_id in tuple(self.captured):
+            self.discard(request_id)

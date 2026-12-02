@@ -169,7 +169,7 @@ def test_pending_save_is_a_miss_without_waiting(setup):
     assert connector.get_num_new_matched_tokens(request(), 0) == (0, False)
 
 
-def test_hybrid_checkpoint_replacement_capacity_and_retry(setup):
+def test_hybrid_checkpoint_is_reclaimable_after_save_and_rechecked_on_retry(setup):
     admission, manager, _, _ = setup(
         12,
         forge=True,
@@ -211,16 +211,18 @@ def test_hybrid_checkpoint_replacement_capacity_and_retry(setup):
         )
     )
     manager.free(source)
-    assert newest.ref_cnt == 1 and older.ref_cnt == 0
+    assert newest.ref_cnt == 0 and older.ref_cnt == 0
+    assert newest in pool.free_block_queue.get_all_free_blocks()
     pool.evict_blocks(set(page_ids[0]))
 
     # Native capacity failure can be retried using the same connector lease.
     manager.new_step_starts()
-    held = pool.get_new_blocks(pool.get_num_free_blocks() - 1)
+    held = [b for b in pool.free_block_queue.get_all_free_blocks() if b is not newest]
+    pool.touch(held)
     resumed = request("resumed", list(range(35)))
     assert admission.get_num_new_matched_tokens(resumed, 0) == (32, False)
     assert manager.allocate_slots(resumed, 3, num_external_computed_tokens=32) is None
-    assert newest.ref_cnt == 1
+    assert newest.ref_cnt == 0
     pool.free_blocks(held)
     assert admission.get_num_new_matched_tokens(resumed, 0) == (32, False)
     assert (
@@ -229,9 +231,16 @@ def test_hybrid_checkpoint_replacement_capacity_and_retry(setup):
     dense_tail, gdn_row = manager.get_block_ids("resumed")
     assert len(dense_tail) == 1
     assert gdn_row[:2] == [pool.null_block.block_id, newest.block_id]
-    assert len(gdn_row) == 3 and newest.ref_cnt == 2
+    assert len(gdn_row) == 3 and newest.ref_cnt == 1
     manager.free(resumed)
-    assert newest.ref_cnt == 1
+    assert newest.ref_cnt == 0
+
+    pending = request("pending", list(range(35)))
+    assert admission.get_num_new_matched_tokens(pending, 0) == (32, False)
+    pool.evict_blocks({newest.block_id})
+    assert admission.get_num_new_matched_tokens(pending, 0) == (0, False)
+    assert "pending" not in admission._admissions
+    assert manager.allocate_slots(pending, 16) is not None
     admission.shutdown()
     assert newest.ref_cnt == 0
 
@@ -784,7 +793,7 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
         assert block.ref_cnt == 0
         assert admission.history_store.reserved_bytes == 0
         if gdn:
-            assert checkpoint_block.ref_cnt == int(not reject)
+            assert checkpoint_block.ref_cnt == 0
             manager.block_pool.evict_blocks({source})
         else:
             assert manager.reset_prefix_cache()
@@ -814,7 +823,7 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
         if gdn:
             read_state, write_state = resumed.scheduled_new_reqs[0].block_ids[1]
             assert read_state == checkpoint and read_state != write_state
-            assert checkpoint_block.ref_cnt == 2
+            assert checkpoint_block.ref_cnt == 1
             slot, metadata = _prepare_hybrid_return(
                 scheduler.vllm_config,
                 cache_config,

@@ -278,14 +278,10 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             return 0, False
         gdn_blocks = None
         if self._gdn is not None:
-            checkpoint = self._gdn.published.get(lease.history.entry_id)
             key = lease.history.key
-            if (
-                checkpoint is None
-                or key is None
-                or checkpoint.tokens != key.prefix_tokens
-                or not checkpoint.matches(key.prefix_hash)
-            ):
+            assert key is not None  # acquire_matching requires a keyed history.
+            checkpoint = self._gdn.lookup(key.prefix_tokens, key.prefix_hash)
+            if checkpoint is None:
                 # An unavailable checkpoint invalidates the pending admission.
                 withdraw_external_prefix_coverage(manager, req_id)
                 self._admissions.pop(req_id, None)
@@ -481,8 +477,6 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                     ):
                         raise ValueError("ready save does not match its native hold")
                     self.history_store.publish(job_id, history)
-                    if self._gdn is not None:
-                        self._gdn.publish(save.request_id, job_id)
                     logger.debug(
                         "Agentic KV published request=%s history=%s prefix=%d bytes=%d",
                         save.request_id,

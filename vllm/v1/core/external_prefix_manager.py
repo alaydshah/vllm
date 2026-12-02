@@ -320,7 +320,7 @@ class ExternalPrefixFullAttentionManager(FullAttentionManager):
 
 
 class ExternalPrefixGDNManager(MambaManager):
-    """Borrow a connector-held checkpoint through the native local-hit path."""
+    """Adopt a native checkpoint through the local-hit allocation path."""
 
     def __init__(self, kv_cache_spec: MambaSpec, **kwargs) -> None:
         super().__init__(kv_cache_spec, **kwargs)
@@ -335,13 +335,15 @@ class ExternalPrefixGDNManager(MambaManager):
             or num_tokens <= 0
             or num_tokens % self.block_size
             or block.is_null
-            or block.ref_cnt <= 0
+            or block.block_hash is None
             or block.block_hash_num_tokens != num_tokens
             or self.req_to_blocks.get(request_id)
             or request_id in self.num_cached_block
-            or (previous is not None and previous != (num_tokens, block))
+            or (previous is not None and previous[0] != num_tokens)
         ):
-            raise ValueError("external GDN requires a held checkpoint before admission")
+            raise ValueError(
+                "external GDN requires a cached checkpoint before admission"
+            )
 
     def _checkpoint_blocks(
         self,
