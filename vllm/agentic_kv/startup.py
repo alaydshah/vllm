@@ -46,9 +46,14 @@ def prepare_backend(config: "VllmConfig") -> None:
 def install_worker(
     connector: "AgenticKVConnector", caches: dict[str, torch.Tensor]
 ) -> None:
+    from vllm.agentic_kv.append_only_bank import MAX_ANCHORS, AppendOnlyBank
     from vllm.agentic_kv.attention.forge import load_paged_forge
     from vllm.agentic_kv.attention.plans import ForgeBatchPlanner
-    from vllm.agentic_kv.residual_codec import ResidualCodec, build_decode_lookup
+    from vllm.agentic_kv.residual_codec import (
+        ResidualCodec,
+        build_decode_lookup,
+        residual_candidate_bytes,
+    )
     from vllm.agentic_kv.worker import ResidentDecode
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
@@ -60,6 +65,22 @@ def install_worker(
     layer_names = tuple(caches)
     page = caches[layer_names[0]].shape[-2]
     device = caches[layer_names[0]].device
+    codec_name = extra.get("resident_save_codec", "residual_only")
+    if codec_name == "append_only":
+        bank_capacity = extra.get("resident_bank_max_anchors", 8)
+        if type(bank_capacity) is not int or not 1 <= bank_capacity <= MAX_ANCHORS:
+            raise ValueError("resident_bank_max_anchors must be in [1, 65536]")
+    elif codec_name == "residual_only":
+        bank_capacity = 1
+    else:
+        raise ValueError("resident_save_codec must be residual_only or append_only")
+    if (
+        residual_candidate_bytes(len(layer_names), page, bank_capacity)
+        > extra["resident_save_candidate_bytes"]
+    ):
+        raise ValueError(
+            "Agentic KV save reservation must fit at least one page and bank"
+        )
     max_seq_len = model.max_model_len
     text = model.hf_text_config
     rope = get_rope(
@@ -109,13 +130,18 @@ def install_worker(
             max_entries=connector.history_store.max_entries,
         )
     )
-    codec = ResidualCodec(layer_names, cos, sin, page)
-    if codec.candidate_bytes(page) > extra["resident_save_candidate_bytes"]:
-        raise ValueError("Agentic KV save reservation must fit at least one page")
+    bank = (
+        AppendOnlyBank(layer_names, bank_capacity, device)
+        if codec_name == "append_only"
+        else None
+    )
+    codec = ResidualCodec(layer_names, cos, sin, page, bank=bank)
     connector.install_async_save(codec)
     logger.info(
-        "Agentic KV startup installed Forge for %d layers (page=%d, query capacity=%d)",
+        "Agentic KV startup installed Forge for %d layers "
+        "(page=%d, queries=%d, codec=%s)",
         len(layer_names),
         page,
         max_queries,
+        codec_name,
     )

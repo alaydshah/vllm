@@ -4,14 +4,26 @@
 """Bounded two-bit reference encoder for the existing Forge residual format."""
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
 from vllm.agentic_kv.save import SaveJob
+from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.agentic_kv.append_only_bank import AppendOnlyBank
 
 _OUTER = 0.09434740990400314
 _INNER = 0.028285745531320572
+logger = init_logger(__name__)
+
+
+def residual_candidate_bytes(layers: int, prefix: int, bank_capacity: int) -> int:
+    # 16-byte record and 64 + 68 + 4 residual bytes per head and token.
+    # Charge the full bank conservatively for each catalog entry.
+    return layers * (4 * prefix * 152 + 8192 * bank_capacity)
 
 
 def build_decode_lookup(device: torch.device) -> torch.Tensor:
@@ -25,11 +37,7 @@ def build_decode_lookup(device: torch.device) -> torch.Tensor:
 
 
 class ResidualCodec:
-    """Store native KV as residual rows against zero anchors, one page at a time.
-
-    This bring-up codec supplies real model histories through the SaveCodec
-    interface. It does not require a trained bank or select shared anchors.
-    """
+    """Encode whole native pages into Forge records and two-bit residuals."""
 
     def __init__(
         self,
@@ -37,9 +45,12 @@ class ResidualCodec:
         cos: torch.Tensor,
         sin: torch.Tensor,
         block_size: int,
+        *,
+        bank: "AppendOnlyBank | None" = None,
     ) -> None:
         self.layers = layers
         self.block_size = block_size
+        self.bank = bank
         inverse = (cos.square() + sin.square()).reciprocal()
         self.inverse_cos = cos * inverse
         self.inverse_sin = sin * inverse
@@ -53,25 +64,26 @@ class ResidualCodec:
         self.anchor = torch.zeros((4, 1, 256), device=device, dtype=torch.float32)
 
     def candidate_bytes(self, prefix_tokens: int) -> int:
-        # Each head has a 16-byte record and 64 + 68 + 4 bytes of residuals per
-        # token. Conservatively charge even the zero anchors shared by layers.
-        return len(self.layers) * (4 * prefix_tokens * 152 + 8192)
+        return residual_candidate_bytes(
+            len(self.layers), prefix_tokens, self.bank.capacity if self.bank else 1
+        )
 
     def _pack(self, codes: torch.Tensor) -> torch.Tensor:
         groups = codes.reshape(-1, 64, 4)
         return (groups << self.shifts).sum(-1).to(torch.uint8)
 
-    def _encode_key(
-        self, key: torch.Tensor, positions: slice
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _unrotate_key(self, key: torch.Tensor, positions: slice) -> torch.Tensor:
         key = key.float()
         first, second = key[..., :64].split(32, dim=-1)
         cos = self.inverse_cos[positions]
         sin = self.inverse_sin[positions]
-        key = torch.cat(
+        return torch.cat(
             (first * cos + second * sin, second * cos - first * sin, key[..., 64:]),
             dim=-1,
-        ).reshape(-1, 256)
+        )
+
+    def _encode_key(self, key: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        key = key.reshape(-1, 256)
         norm = key.norm(dim=-1, keepdim=True)
         transformed = key / (norm.clamp_min(1e-8) * 16)
         # The original encoder uses an orthonormal Walsh-Hadamard transform.
@@ -94,6 +106,40 @@ class ResidualCodec:
         header = torch.cat((scale, minimum), dim=-1).half().view(torch.uint8)
         return torch.cat((self._pack(codes), header), dim=-1)
 
+    @staticmethod
+    def _project(rows: torch.Tensor, anchors: torch.Tensor):
+        # Source projection chooses the basis explaining the most row energy.
+        dots = rows @ anchors.transpose(-1, -2)
+        norm = anchors.square().sum(-1).clamp_min_(1e-20)
+        ids = (dots.square() / norm[:, None, :]).argmax(-1)
+        scale = (
+            dots.gather(-1, ids[..., None]).squeeze(-1) / norm.gather(1, ids)
+        ).half()
+        basis = anchors.gather(1, ids[..., None].expand_as(rows))
+        return rows - basis * scale[..., None], ids.to(torch.int32), scale
+
+    def _fit_bank(self, name, slot, key, value, records, valid):
+        bank = self.bank
+        assert bank is not None
+        key = bank.pack_key(key)
+        value = value.float()
+        if slot < bank.capacity:
+            # One candidate per head and plane. The page mean is a simple
+            # seed policy; selection itself is per token against all anchors.
+            bank.stage(name, slot, key.mean(dim=1), value.mean(dim=1))
+        bank_k, bank_v = bank.layers[name]
+        active = min(slot + 1, bank.capacity)
+        key, k_ids, k_scale = self._project(key, bank_k[:, :active])
+        value, v_ids, v_scale = self._project(value, bank_v[:, :active])
+        records[..., 0] = k_ids | (v_ids << 16)
+        records[..., 1] = (k_scale.view(torch.int16).int() & 0xFFFF) | (
+            v_scale.view(torch.int16).int() << 16
+        )
+        valid.logical_and_(
+            torch.isfinite(k_scale).all() & torch.isfinite(v_scale).all()
+        )
+        return bank.unpack_key(key), value
+
     def encode(
         self, job: SaveJob, caches: Mapping[str, torch.Tensor]
     ) -> Mapping[str, ForgeHistoryLayer] | None:
@@ -107,6 +153,7 @@ class ResidualCodec:
         result = {}
         valid = torch.ones((), dtype=torch.bool, device=self.anchor.device)
         bases = (0, prefix, 2 * prefix, 3 * prefix)
+        first_slot = self.bank.size if self.bank is not None else 0
         for name in self.layers:
             native = caches[name]
             records = torch.zeros(
@@ -123,7 +170,17 @@ class ResidualCodec:
                 start = logical * self.block_size
                 positions = slice(start, start + self.block_size)
                 key, value = native[physical].split(256, dim=-1)
-                codes, scale = self._encode_key(key, positions)
+                key = self._unrotate_key(key, positions)
+                if self.bank is not None:
+                    key, value = self._fit_bank(
+                        name,
+                        first_slot + logical,
+                        key,
+                        value,
+                        records[:, positions],
+                        valid,
+                    )
+                codes, scale = self._encode_key(key)
                 values = self._encode_value(value)
                 valid.logical_and_(torch.isfinite(scale).all())
                 valid.logical_and_(
@@ -135,14 +192,29 @@ class ResidualCodec:
                 value_codes[:, positions] = values.view(4, self.block_size, 68)
                 scales[:, positions] = scale.view(4, self.block_size)
                 records[:, positions, 2:] = (self.indices + start)[None, :, None]
+            bank_k, bank_v = (
+                self.bank.layers[name]
+                if self.bank is not None
+                else (self.anchor, self.anchor)
+            )
             result[name] = ForgeHistoryLayer(
                 records,
                 key_codes.view(-1, 64),
                 value_codes.view(-1, 68),
                 scales.view(-1),
-                self.anchor,
-                self.anchor,
+                bank_k,
+                bank_v,
                 bases,
                 bases,
             )
-        return result if valid.item() else None
+        if not valid.item():
+            return None
+        if self.bank is not None:
+            self.bank.commit(min(first_slot + len(job.block_ids), self.bank.capacity))
+            logger.debug(
+                "Agentic KV bank encoded request=%s anchors=%d capacity=%d",
+                job.request_id,
+                self.bank.size,
+                self.bank.capacity,
+            )
+        return result

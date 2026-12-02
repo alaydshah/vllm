@@ -1267,3 +1267,92 @@ def test_reference_residual_codec_matches_its_dense_reconstruction():
     logits = (query.float() @ dense_key.transpose(1, 2)) * 0.0625
     expected = (logits.softmax(-1) @ dense_value).to(out.dtype)
     torch.testing.assert_close(out, expected, rtol=0.01, atol=0.01)
+
+
+def test_append_only_bank_preserves_published_history_across_saves():
+    device = _forge_device()
+    from vllm.agentic_kv.append_only_bank import AppendOnlyBank
+    from vllm.agentic_kv.attention.forge import paged_decode
+    from vllm.agentic_kv.residual_codec import ResidualCodec, build_decode_lookup
+    from vllm.agentic_kv.save import SaveJob
+
+    page = 16
+    planner = _forge_planner(device, 1, 32)
+    planner.rotary[:, 0:64:4] = planner.rotary[:, 1:64:4] = 0.0625 * np.log2(np.e)
+    planner.rotary[:, 64:66] = 0.0625 * np.log2(np.e)
+    planner.lookup.copy_(build_decode_lookup(device))
+    cos = torch.ones(32, 32, device=device)
+    names = ("layer",)
+    bank = AppendOnlyBank(names, 2, device)
+    codec = ResidualCodec(names, cos, torch.zeros_like(cos), page, bank=bank)
+    native = torch.zeros((3, 4, page, 512), device=device, dtype=torch.bfloat16)
+    native[0, ..., 2], native[1, ..., 75] = 1, 2
+    native[0, ..., 256:] = 3
+    native[1, ..., 256::2] = 4
+    native[1, ..., 257::2] = -4
+    native[2].copy_(native[1])
+    native[2, ..., 256] = float("nan")
+    query = torch.zeros((1, 4, 6, 256), device=device, dtype=native.dtype)
+    query[..., 2], query[..., 75] = 7, -3
+    suffix = torch.zeros((1, page, 4, 256), device=device, dtype=native.dtype)
+    table = torch.zeros((1, 1), device=device, dtype=torch.int32)
+
+    def encode(block):
+        key = HistoryKey("test", page, page, b"source")
+        descriptor = HistoryDescriptor(str(block), str(block), page, key)
+        return codec.encode(
+            SaveJob(str(block), descriptor, (block,), codec.candidate_bytes(page)),
+            {"layer": native},
+        )
+
+    def read(history):
+        binding = planner.build([page + 1], [history])["layer"]
+        out = torch.empty_like(query)
+        paged_decode(
+            binding.kernel,
+            binding.workspace,
+            query,
+            out,
+            suffix,
+            suffix,
+            table,
+            binding.routes,
+        )
+        return out
+
+    first = encode(0)
+    assert first is not None and bank.size == 1
+    old = first["layer"]
+    anchors = old.bank_k[:, :1].clone(), old.bank_v[:, :1].clone()
+    records = old.records.clone()
+    writer = torch.cuda.Stream(device=device)
+    writer.wait_stream(torch.cuda.current_stream(device))
+    first_output = read(first)
+    with torch.cuda.stream(writer):
+        assert encode(2) is None and bank.size == 1
+        second = encode(1)
+
+    assert second is not None and bank.size == 2
+    new = second["layer"]
+    assert new.bank_k.data_ptr() == old.bank_k.data_ptr()
+    assert new.bank_v.data_ptr() == old.bank_v.data_ptr()
+    assert torch.all(new.records[..., 0] == 1 | (1 << 16))
+    assert torch.all(new.records[..., 1] != 0)
+    torch.testing.assert_close(old.bank_k[:, :1], anchors[0], rtol=0, atol=0)
+    torch.testing.assert_close(old.bank_v[:, :1], anchors[1], rtol=0, atol=0)
+    torch.testing.assert_close(old.records, records, rtol=0, atol=0)
+    torch.testing.assert_close(read(first), first_output, rtol=0, atol=0)
+
+    # A full bank reuses the best existing anchors. Constant token rows are
+    # represented exactly by their mean and a zero residual.
+    at_capacity = encode(1)
+    assert at_capacity is not None and bank.size == 2
+    torch.testing.assert_close(at_capacity["layer"].records, new.records)
+    for block, history in enumerate((first, at_capacity)):
+        key, value = native[block].float().split(256, dim=-1)
+        key = torch.cat((key, torch.zeros_like(key[:, :1])), dim=1)
+        value = torch.cat((value, torch.zeros_like(value[:, :1])), dim=1)
+        expected = (query.float() @ key.transpose(1, 2) / 16).softmax(-1) @ value
+        torch.testing.assert_close(
+            read(history), expected.to(native.dtype), rtol=0.01, atol=0.01
+        )
