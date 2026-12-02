@@ -319,6 +319,17 @@ class EngineCore:
         kv_cache_configs = get_kv_cache_configs(
             vllm_config, kv_cache_specs, available_gpu_memory
         )
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.is_kv_transfer_instance:
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
+            )
+
+            connector_cls = KVConnectorFactory.get_connector_class(transfer)
+            kv_cache_configs = [
+                connector_cls.configure_kv_cache_groups(vllm_config, config)
+                for config in kv_cache_configs
+            ]
         for kv_cache_config in kv_cache_configs:
             kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
 

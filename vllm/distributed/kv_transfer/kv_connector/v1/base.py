@@ -194,6 +194,18 @@ class KVConnectorBase_V1(ABC):
     Base class for KV connectors.
     """
 
+    @classmethod
+    def prepare_model_load(cls, vllm_config: "VllmConfig") -> None:
+        """Register optional model backends before a worker loads weights."""
+        return
+
+    @classmethod
+    def configure_kv_cache_groups(
+        cls, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> "KVCacheConfig":
+        """Customize planned cache groups before scheduler and worker initialization."""
+        return kv_cache_config
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
