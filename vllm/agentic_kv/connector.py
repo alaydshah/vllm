@@ -25,9 +25,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
     SupportsHMA,
 )
+from vllm.logger import init_logger
 from vllm.v1.core.external_prefix_manager import (
     ExternalPrefixFullAttentionManager,
     ExternalPrefixGDNManager,
+    configure_external_prefix_groups,
     register_external_prefix_coverage,
     withdraw_external_prefix_coverage,
 )
@@ -46,6 +48,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -78,6 +82,42 @@ class _Admission:
 
 
 class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
+    @classmethod
+    def prepare_model_load(cls, vllm_config: "VllmConfig") -> None:
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        if transfer.kv_connector_extra_config.get("experimental_startup") is True:
+            from vllm.agentic_kv.startup import prepare_backend
+
+            prepare_backend(vllm_config)
+
+    @classmethod
+    def configure_kv_cache_groups(
+        cls, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> "KVCacheConfig":
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        extra = transfer.kv_connector_extra_config
+        if extra.get("experimental_startup") is not True:
+            return kv_cache_config
+        configured = configure_external_prefix_groups(
+            kv_cache_config, enable_gdn=bool(extra.get("resident_gdn_max_checkpoints"))
+        )
+        boundary = lcm(
+            *(g.kv_cache_spec.block_size for g in configured.kv_cache_groups)
+        )
+        limit = extra.get("resident_save_max_tokens", 0)
+        model = vllm_config.model_config
+        if (
+            type(limit) is not int
+            or limit < boundary
+            or (model is not None and model.max_model_len <= boundary)
+        ):
+            raise ValueError(
+                f"Agentic KV startup must allow saving one {boundary}-token boundary"
+            )
+        return configured
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -102,6 +142,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             raise ValueError("Agentic KV currently requires single-worker execution")
         extra = self._kv_transfer_config.kv_connector_extra_config
+        self._startup = extra.get("experimental_startup") is True
         self._resident_decode_enabled = (
             extra.get("experimental_resident_decode") is True
         )
@@ -160,6 +201,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             and not self._save_tokens
         ):
             raise ValueError("hybrid async save requires a bounded GDN checkpoint pool")
+        if self._startup and not self._save_tokens:
+            raise ValueError("Agentic KV startup requires bounded asynchronous saves")
         self._pending_save: SaveJob | None = None
         self._send_save = False
         self._save_caches: dict[str, torch.Tensor] | None = None
@@ -440,6 +483,13 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                     self.history_store.publish(job_id, history)
                     if self._gdn is not None:
                         self._gdn.publish(save.request_id, job_id)
+                    logger.debug(
+                        "Agentic KV published request=%s history=%s prefix=%d bytes=%d",
+                        save.request_id,
+                        job_id,
+                        history.prefix_tokens,
+                        num_bytes,
+                    )
                     continue
                 if self._gdn is not None:
                     raise ValueError("hybrid readiness requires a native checkpoint")
@@ -495,6 +545,10 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             assert self._save_group is not None
             group = self._kv_cache_config.kv_cache_groups[self._save_group]
             self._save_caches = {name: kv_caches[name] for name in group.layer_names}
+            if self._startup:
+                from vllm.agentic_kv.startup import install_worker
+
+                install_worker(self, self._save_caches)
 
     def install_async_save(self, codec: "SaveCodec") -> None:
         if (

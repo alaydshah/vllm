@@ -1205,3 +1205,65 @@ def test_forge_planner_reads_distinct_histories_in_mixed_batch():
     torch.testing.assert_close(
         reordered_out, expected[[2, 0, 1]].expand_as(out), rtol=0, atol=0
     )
+
+
+def test_reference_residual_codec_matches_its_dense_reconstruction():
+    device = _forge_device()
+    from vllm.agentic_kv.attention.forge import paged_decode
+    from vllm.agentic_kv.residual_codec import ResidualCodec, build_decode_lookup
+    from vllm.agentic_kv.save import SaveJob
+
+    page = 16
+    generator = torch.Generator(device=device).manual_seed(21)
+    planner = _forge_planner(device, 1, 32)
+    planner.rotary[:, 0:64:4] = planner.rotary[:, 1:64:4] = 0.0625 * np.log2(np.e)
+    planner.rotary[:, 64:66] = 0.0625 * np.log2(np.e)
+    planner.lookup.copy_(build_decode_lookup(device))
+    cos = torch.ones(32, 32, device=device)
+    codec = ResidualCodec(("layer",), cos, torch.zeros_like(cos), page)
+    indices = torch.arange(256, device=device, dtype=torch.int32)
+    bits = (indices[:, None] & indices)[:, :, None] >> torch.arange(8, device=device)
+    hadamard = (1 - 2 * ((bits & 1).sum(-1) % 2)).float() / 16
+    choices = torch.randint(4, (4, page, 256), generator=generator, device=device)
+    centroids = torch.tensor(
+        [-0.09434741, -0.028285746, 0.028285746, 0.09434741], device=device
+    )
+    key = (centroids[choices] @ hadamard).to(torch.bfloat16)
+    value = torch.randint(4, key.shape, generator=generator, device=device).to(
+        key.dtype
+    )
+    caches = {"layer": torch.cat((key, value), dim=-1).unsqueeze(0)}
+    desc = HistoryDescriptor(
+        "residual",
+        "zero",
+        page,
+        HistoryKey("residual", page, page, b"test"),
+    )
+    history = codec.encode(
+        SaveJob("A", desc, (0,), codec.candidate_bytes(page)), caches
+    )
+    assert history is not None
+    suffix = torch.zeros((1, page, 4, 256), device=device, dtype=key.dtype)
+    binding = planner.build([page + 1], [history])["layer"]
+    query = torch.randn(
+        (1, 4, 6, 256), generator=generator, device=device, dtype=key.dtype
+    )
+    out = torch.empty_like(query)
+    table = torch.zeros((1, 1), device=device, dtype=torch.int32)
+    paged_decode(
+        binding.kernel,
+        binding.workspace,
+        query,
+        out,
+        suffix,
+        suffix,
+        table,
+        binding.routes,
+    )
+    dense_key = torch.cat((key.float(), torch.zeros_like(key[:, :1]).float()), dim=1)
+    dense_value = torch.cat(
+        (value.float(), torch.zeros_like(value[:, :1]).float()), dim=1
+    )
+    logits = (query.float() @ dense_key.transpose(1, 2)) * 0.0625
+    expected = (logits.softmax(-1) @ dense_value).to(out.dtype)
+    torch.testing.assert_close(out, expected, rtol=0.01, atol=0.01)

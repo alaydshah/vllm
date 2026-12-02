@@ -150,6 +150,12 @@ class KVConnectorFactory:
 # only load the files corresponding to the current connector.
 
 KVConnectorFactory.register_connector(
+    "AgenticKVConnector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.agentic_kv_connector",
+    "AgenticKVConnector",
+)
+
+KVConnectorFactory.register_connector(
     "ExampleConnector",
     "vllm.distributed.kv_transfer.kv_connector.v1.example_connector",
     "ExampleConnector",
