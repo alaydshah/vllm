@@ -338,12 +338,14 @@ class ResearchCodec(ResidualCodec):
                 kbases,
                 vbases,
             )
+            totals = moments.sum((0, 2)).tolist()
             summaries.append(
                 dict(
                     layer=name,
                     prefill_samples=len(self.pending.prefill),
                     decode_samples=len(self.pending.decode),
-                    mass=float(moments[:, 0].sum()),
+                    mass=totals[0],
+                    moment_sums=dict(zip(("mass", "w2", "qw2", "qoutw2"), totals)),
                     new_key_quota=qk,
                     new_value_quota=qv,
                 )
