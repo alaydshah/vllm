@@ -9,6 +9,167 @@ from vllm.agentic_kv.history import HistoryKey, SavedHistory
 from vllm.agentic_kv.store import HistoryStore
 
 
+def _cpu_prefix(cache, key, *, anchor=None, parent=None, source="execution"):
+    reservation = cache.reserve(60)
+    assert reservation is not None
+    owned_anchor = anchor is None
+    anchor = anchor or cache.put_anchor(reservation, b"a" * 10)
+    page = cache.put_page(
+        reservation, key, b"p" * 20, (anchor,), source=source, parent=parent
+    )
+    gdn = cache.put_gdn(reservation, key, b"g" * 30, source=source)
+    assert cache.publish(page, gdn)
+    result = anchor.resource, page.resource, gdn.resource
+    page.release()
+    gdn.release()
+    if owned_anchor:
+        anchor.release()
+    reservation.close()
+    return result
+
+
+def test_cpu_page_gc_keeps_shared_parent_and_releases_only_its_checkpoint():
+    from vllm.agentic_kv.cpu_cache import CPUPageCache
+
+    cache = CPUPageCache(1000, 8, 100, 16)
+    first = HistoryKey("model", 16, 16, b"page1")
+    second = replace(first, prefix_tokens=32, prefix_hash=b"page2")
+    a, p, g = _cpu_prefix(cache, first)
+    anchor, parent = cache.retain(a), cache.retain(p)
+    _, child, child_gdn = _cpu_prefix(cache, second, anchor=anchor, parent=parent)
+    anchor.release()
+    parent.release()
+    assert cache.resident_bytes == 110
+    assert cache.retire(first)
+    assert not cache.contains(g)
+    assert all(cache.contains(x) for x in (a, p, child, child_gdn))
+    assert cache.resident_bytes == 80
+    assert cache.retire(second)
+    assert cache.resident_bytes == cache.reserved_bytes == 0
+    assert not any(cache.contains(x) for x in (a, p, child, child_gdn))
+
+
+def test_cpu_eviction_waits_for_gpu_or_transfer_lease_before_freeing_anchors():
+    from vllm.agentic_kv.cpu_cache import CPUPageCache
+
+    cache = CPUPageCache(60, 4, 100, 16)
+    key = HistoryKey("model", 16, 16, b"prefix")
+    a, p, g = _cpu_prefix(cache, key)
+    lease = cache.acquire(key)
+    transfer = lease.clone()
+    assert cache.reserve(1) is None  # LFU cannot free an in-use prefix.
+    assert cache.retire(key) and cache.acquire(key) is None
+    lease.release()
+    assert cache.resident_bytes == 60
+    assert all(cache.contains(x) for x in (a, p, g))
+    transfer.release()
+    transfer.release()  # Stale completion must not change another generation.
+    assert cache.resident_bytes == 0
+    with pytest.raises(ValueError, match="reclaimed"):
+        cache.retain(a)
+
+
+def test_cpu_lfu_counts_use_once_not_polling_and_new_objects_never_alias_old_ids():
+    from vllm.agentic_kv.cpu_cache import CPUPageCache
+
+    cache = CPUPageCache(120, 4, 100, 16)
+    hot = HistoryKey("model", 16, 16, b"hot")
+    cold = replace(hot, prefix_hash=b"cold")
+    _, _, _ = _cpu_prefix(cache, hot)
+    cold_anchor, _, _ = _cpu_prefix(cache, cold)
+    for _ in range(5):
+        assert cache.lookup("model", [b"cold"], 16, 17) == cold
+    lease = cache.acquire(hot)
+    cache.mark_used(lease)
+    cache.mark_used(lease)
+    lease.release()
+    reservation = cache.reserve(60)
+    assert reservation is not None
+    assert cache.acquire(cold) is None and not cache.contains(cold_anchor)
+    replacement = cache.put_anchor(reservation, b"new")
+    assert replacement.resource != cold_anchor
+    assert cache.lookup("other-model", [b"hot"], 16, 17) is None
+    replacement.release()
+    reservation.close()
+    assert cache.reserved_bytes == 0
+
+
+def test_cpu_restart_rejects_wrong_boundary_or_different_execution_atomically():
+    from vllm.agentic_kv.cpu_cache import CPUPageCache
+
+    cache = CPUPageCache(1000, 8, 100, 16)
+    key = HistoryKey("model", 16, 16, b"prefix")
+    reservation = cache.reserve(100)
+    anchor = cache.put_anchor(reservation, b"anchor")
+    page = cache.put_page(reservation, key, b"page", (anchor,), source="A")
+    for checkpoint_key, source in [
+        (key, "B"),
+        (replace(key, prefix_hash=b"other"), "A"),
+    ]:
+        gdn = cache.put_gdn(reservation, checkpoint_key, b"state", source=source)
+        with pytest.raises(ValueError, match="one execution"):
+            cache.publish(page, gdn)
+        gdn.release()
+    assert cache.acquire(key) is None
+    page.release()
+    anchor.release()
+    reservation.close()
+    assert cache.resident_bytes == cache.reserved_bytes == 0
+
+
+def test_cpu_bank_resumes_after_gc_without_changing_live_anchor_slots():
+    from vllm.agentic_kv.cpu_bank import CPUAnchorBank
+    from vllm.agentic_kv.cpu_cache import CPUPageCache
+
+    cache = CPUPageCache(1000, 8, 100, 16)
+    bank = CPUAnchorBank(cache, 2, 10)
+    first, second = bank.reserve(), bank.reserve()
+    assert (first.slot, second.slot) == (0, 1)
+    a, b = first.commit(b"a" * 10), second.commit(b"b" * 10)
+    key = HistoryKey("model", 16, 16, b"prefix")
+    _cpu_prefix(cache, key, anchor=a)
+    a.release()
+    assert bank.reserve() is None
+    gpu = bank.snapshot()
+    assert cache.retire(key)
+    # A queued transfer/reader still needs the old anchor, even without a prefix.
+    assert bank.reserve() is None
+    old_identity = gpu[0].resource
+    gpu[0].release()
+    admission = bank.reserve()
+    assert admission.slot == 0
+    new = admission.commit(b"c" * 10)
+    assert new.resource != old_identity
+    assert gpu[1].snapshot()[b.resource].data == b"b" * 10
+    assert not cache.contains(old_identity)
+    gpu[1].release()
+    b.release()
+    new.release()
+    assert cache.resident_bytes == cache.reserved_bytes == 0
+
+
+def test_cpu_bank_aborted_or_invalid_admission_does_not_leak_capacity():
+    from vllm.agentic_kv.cpu_bank import CPUAnchorBank
+    from vllm.agentic_kv.cpu_cache import CPUPageCache
+
+    cache = CPUPageCache(100, 8, 100, 16)
+    bank = CPUAnchorBank(cache, 1, 10)
+    ticket = bank.reserve()
+    assert bank.reserve() is None and cache.reserved_bytes == 10
+    with pytest.raises(ValueError, match="size"):
+        ticket.commit(b"wrong")
+    ticket.close()
+    ticket.close()
+    assert cache.reserved_bytes == 0
+    with pytest.raises(ValueError, match="stale"):
+        ticket.commit(b"a" * 10)
+    replacement = bank.reserve()
+    assert replacement.slot == ticket.slot
+    anchor = replacement.commit(b"b" * 10)
+    anchor.release()
+    assert cache.resident_bytes == cache.reserved_bytes == 0
+
+
 def entry(name="v1", size=100):
     return SavedHistory(name, 64, 16, "bank7", size, object())
 
