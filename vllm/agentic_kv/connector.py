@@ -39,7 +39,7 @@ from vllm.v1.request import RequestStatus
 if TYPE_CHECKING:
     import torch
 
-    from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
+    from vllm.agentic_kv.attention.plans import HistoryLayer
     from vllm.agentic_kv.research.observations import QueryObservations
     from vllm.agentic_kv.save import SaveCodec
     from vllm.agentic_kv.worker import ResidentDecode
@@ -709,7 +709,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     def register_resident_history(
         self,
         descriptor: HistoryDescriptor,
-        layers: Mapping[str, "ForgeHistoryLayer"],
+        layers: Mapping[str, "HistoryLayer"],
         ready: "torch.cuda.Event",
     ) -> bool:
         worker = self._resident_decode

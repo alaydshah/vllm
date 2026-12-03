@@ -47,6 +47,8 @@ class TiledPrefillPlan:
     payloads: tuple[torch.Tensor, ...]
     requests: int
     max_seq_len: int
+    compressed_pages: bool = False
+    owners: tuple[object, ...] = ()
 
     def __post_init__(self):
         if (
@@ -155,7 +157,8 @@ def tiled_prefill(
     if any(not 1 <= p <= parts for p in partitions):
         raise ValueError("tiled prefill partitions exceed reserved capacity")
     result = scratch.output[:count]
-    kernel.prefill(
+    launch = kernel.prefill_pages if plan.compressed_pages else kernel.prefill
+    launch(
         plan.owner_ptrs,
         plan.meta,
         plan.rotary,
@@ -203,6 +206,8 @@ class TiledBinding:
                 self.plan.payloads,
                 1,
                 self.plan.max_seq_len,
+                self.plan.compressed_pages,
+                self.plan.owners,
             )
             tiled_prefill(
                 self.kernel,

@@ -301,6 +301,8 @@ struct Owner {  // wave-uniform per-(owner, head) state hoisted out of the token
       toff;  // 32-bit offsets of this (owner, head) inside the shared streams
   NativePages pages;
   int n;
+  const int64_t* compressed;
+  int compressed_size;
 };
 // Opaque-value barrier: forces the operands to be materialised here (keeps the
 // residual lookups ahead of the wave-uniform branches so the compiler cannot
@@ -365,6 +367,35 @@ __device__ __forceinline__ Record load_record_readonly(const Record* base,
                 __ushort_as_half((uint16_t)(b >> 16)),
                 (int32_t)c,
                 (int32_t)d};
+}
+
+#include "compressed_pages.cuh"
+
+template <bool COMPRESSED>
+__device__ __forceinline__ Owner page_owner(const Owner& owner, int pos) {
+  Owner o = owner;
+  if constexpr (COMPRESSED) {
+    if (pos < o.n) {
+      const auto page = compressed_page(
+          o.compressed, compressed_index(pos, o.compressed_size));
+      o.records = page.records;
+      o.rrec = make_rsrc(page.records);
+      o.rk = make_rsrc(page.key);
+      o.rv = make_rsrc(page.value);
+      o.vres = page.value;
+      o.kscale = page.scales;
+      o.rks = make_rsrc(page.scales);
+      o.koff = o.voff = 0;
+    }
+  }
+  return o;
+}
+template <bool COMPRESSED>
+__device__ __forceinline__ int record_position(const Owner& o, int pos) {
+  if constexpr (COMPRESSED) {
+    return compressed_offset(pos, o.compressed_size);
+  }
+  return pos;
 }
 
 // One memory round trip per token: every per-token load (residual code bytes,
@@ -557,22 +588,27 @@ __device__ __forceinline__ Record record_from_quad(const u4 w) {
 // The precise variant keeps the SMEM record pair (its SGPR budget is already at
 // the limit: the VGPR form pushed it to ~57 SGPR spills with v_writelane inside
 // the tile loop), so the prefetch is a no-op there.
-template <bool PRECISE>
+template <bool PRECISE, bool COMPRESSED>
 __device__ __forceinline__ void prefetch_records(const Owner& o, int pos0,
                                                  u4 (&recv)[2]) {
   if constexpr (!PRECISE) {
     if (pos0 < o.n) {
-      recv[0] = load_record_quad(o, pos0);
-      recv[1] = load_record_quad(o, pos0 + 1);
+      const auto current = page_owner<COMPRESSED>(o, pos0);
+      // Pairs are aligned to two tokens and even-sized pages never split one.
+      const int local = record_position<COMPRESSED>(o, pos0);
+      recv[0] = load_record_quad(current, local);
+      recv[1] = load_record_quad(current, local + 1);
     }
   }
 }
-template <bool PRECISE>
+template <bool PRECISE, bool COMPRESSED>
 __device__ __forceinline__ void issue_pair(
     const Owner& o, __amdgpu_buffer_rsrc_t srk, __amdgpu_buffer_rsrc_t srv,
     int pos0, int end, int prior, int h, uint32_t vstride, int lane,
     uint32_t offr, Pending& P, u4 (&recv)[2]) {
   const int n = o.n;
+  const auto current = page_owner<COMPRESSED>(o, pos0);
+  const int local = record_position<COMPRESSED>(o, pos0);
   // Both records of the pair were prefetched one tile ago (record fields are
   // only consumed inside the pos<n branches, so a clamped record is never
   // applied); the pair of the next tile goes out now. Precise: both records in
@@ -581,15 +617,16 @@ __device__ __forceinline__ void issue_pair(
   P.r[1] = P.r[0];
   if constexpr (PRECISE) {
     if (pos0 < n && pos0 < end) {
-      P.r[0] = load_record_readonly(o.records, pos0);
-      P.r[1] = load_record_readonly(o.records, min(pos0 + 1, n - 1));
+      P.r[0] = load_record_readonly(current.records, local);
+      P.r[1] =
+          load_record_readonly(current.records, local + min(1, n - pos0 - 1));
     }
   } else {
     if (pos0 < n && pos0 < end) {
       P.r[0] = record_from_quad(recv[0]);
       P.r[1] = record_from_quad(recv[1]);
     }
-    prefetch_records<PRECISE>(o, pos0 + 16, recv);
+    prefetch_records<PRECISE, COMPRESSED>(o, pos0 + 16, recv);
   }
 // Pending fields are left unassigned on the branches that do not load them:
 // finish_pair reads each field only under the same type predicate, so
@@ -601,14 +638,16 @@ __device__ __forceinline__ void issue_pair(
       if (pos < n) {
         const uint32_t kb = (uint32_t)max(P.r[it].ks, 0),
                        vb = (uint32_t)max(P.r[it].vs, 0);
-        const uint32_t krow = o.koff + (kb << 6), vrow = o.voff + vb * 68u;
-        P.kby[it] =
-            __builtin_amdgcn_raw_buffer_load_b8(o.rk, (uint32_t)lane, krow, 0);
-        P.vby[it] =
-            __builtin_amdgcn_raw_buffer_load_b8(o.rv, (uint32_t)lane, vrow, 0);
-        P.ksc[it] = __builtin_amdgcn_raw_buffer_load_b32(o.rks, 0u, kb * 4u, 0);
+        const uint32_t krow = current.koff + (kb << 6),
+                       vrow = current.voff + vb * 68u;
+        P.kby[it] = __builtin_amdgcn_raw_buffer_load_b8(
+            current.rk, (uint32_t)lane, krow, 0);
+        P.vby[it] = __builtin_amdgcn_raw_buffer_load_b8(
+            current.rv, (uint32_t)lane, vrow, 0);
+        P.ksc[it] =
+            __builtin_amdgcn_raw_buffer_load_b32(current.rks, 0u, kb * 4u, 0);
         P.hdr[it] =
-            __builtin_amdgcn_raw_buffer_load_b32(o.rv, 0u, vrow + 64u, 0);
+            __builtin_amdgcn_raw_buffer_load_b32(current.rv, 0u, vrow + 64u, 0);
         P.rq[it] = buffer_load16(o.rrot, offr,
                                  (uint32_t)pos * (uint32_t)(ROT_STRIDE * 4));
         P.ak[it] =
@@ -822,7 +861,7 @@ __device__ __forceinline__ int qphysical(int p) {
 // [parts][rows][24][256] (+ ml) merged by fused_merge; with parts==1 it writes
 // Y directly (absolute query row). Blocks are issued longest-causal-range first
 // (LPT): blockIdx.x = 0 takes the last query tile of the region.
-template <bool PRECISE>
+template <bool PRECISE, bool COMPRESSED = false>
 __global__ void __launch_bounds__(512)
     fused_y_kernel(const int64_t* owner_ptrs, const int64_t* meta,
                    const int32_t* jobs, const float* rot, const f4* lut,
@@ -855,20 +894,33 @@ __global__ void __launch_bounds__(512)
   }
   Owner o;
   o.pages = pages;
-  o.records = reinterpret_cast<const Record*>(p[0]) + md[0];
   o.n = n;
-  o.vres = reinterpret_cast<const uint8_t*>(p[2]);
-  o.koff = md[4];
-  o.voff = md[5];
-  o.kscale = reinterpret_cast<const float*>(p[3]) + md[9];
+  o.compressed = nullptr;
+  o.compressed_size = 0;
+  if constexpr (COMPRESSED) {
+    o.compressed_size = (int)p[7];
+    o.compressed = reinterpret_cast<const int64_t*>(p[6]) +
+                   h * (n / o.compressed_size) * 4;
+    o.records = nullptr;
+    o.vres = nullptr;
+    o.kscale = nullptr;
+    o.koff = o.voff = 0;
+    o.rk = make_rsrc(static_cast<const uint8_t*>(nullptr));
+    o.rv = make_rsrc(static_cast<const uint8_t*>(nullptr));
+  } else {
+    o.records = reinterpret_cast<const Record*>(p[0]) + md[0];
+    o.vres = reinterpret_cast<const uint8_t*>(p[2]);
+    o.koff = md[4];
+    o.voff = md[5];
+    o.kscale = reinterpret_cast<const float*>(p[3]) + md[9];
+    o.rk = make_rsrc(reinterpret_cast<const uint8_t*>(p[1]));
+    o.rv = make_rsrc(reinterpret_cast<const uint8_t*>(p[2]));
+  }
   o.toff = md[6];
-  o.rk = make_rsrc(reinterpret_cast<const uint8_t*>(p[1]));
-  o.rv = make_rsrc(reinterpret_cast<const uint8_t*>(p[2]));
   o.rbk = make_rsrc_rows(reinterpret_cast<const float*>(p[4]) + boff, 16);
   o.rbv = make_rsrc_rows(reinterpret_cast<const float*>(p[5]) + boff, 16);
   o.rrot = make_rsrc(rot);
-  o.rtk = make_rsrc_rows(reinterpret_cast<const BF16*>(p[6]), 8);
-  o.rtv = make_rsrc_rows(reinterpret_cast<const BF16*>(p[7]), 8);
+
   o.rks = make_rsrc(o.kscale);
   o.rrec = make_rsrc(o.records);
   const auto srk = make_rsrc_rows(suffix_k, 8),
@@ -938,15 +990,15 @@ __global__ void __launch_bounds__(512)
   // SGPR spills with v_writelane in its tile loop and R3 / general got slower,
   // so the prologue order stays.)
   u4 recv[2] = {u4{0u, 0u, 0u, 0u}, u4{0u, 0u, 0u, 0u}};
-  prefetch_records<PRECISE>(o, begin + 2 * wave, recv);
+  prefetch_records<PRECISE, COMPRESSED>(o, begin + 2 * wave, recv);
   __syncthreads();  // tables visible to every wave
   // Prologue: tile `begin` is decoded into buffer 0 before the loop (its loads
   // are the only exposed ones).
   int buf = 0;
   if (begin < end) {
     Pending P;
-    issue_pair<PRECISE>(o, srk, srv, begin + 2 * wave, end, prior, h,
-                        (uint32_t)vstride, lane, offr, P, recv);
+    issue_pair<PRECISE, COMPRESSED>(o, srk, srv, begin + 2 * wave, end, prior,
+                                    h, (uint32_t)vstride, lane, offr, P, recv);
     finish_pair<PRECISE>(P, tables, sg, begin + 2 * wave, end, n, wave, lane,
                          keys, keys + 16 * 256, values, values + 16 * 256);
   }
@@ -960,8 +1012,8 @@ __global__ void __launch_bounds__(512)
     const bool more = nb < end;  // block-uniform
     Pending P;
     if (more)
-      issue_pair<PRECISE>(o, srk, srv, nb + 2 * wave, end, prior, h,
-                          (uint32_t)vstride, lane, offr, P, recv);
+      issue_pair<PRECISE, COMPRESSED>(o, srk, srv, nb + 2 * wave, end, prior, h,
+                                      (uint32_t)vstride, lane, offr, P, recv);
     asm volatile("" ::
                      : "memory");  // loads above stay above; the LDS traffic of
                                    // the compute stays below
@@ -1205,6 +1257,7 @@ std::vector<int64_t> select_parts(int64_t start, int64_t count,
   return {(int64_t)choose(fast, 0), (int64_t)choose(count - fast, fast)};
 }
 
+template <bool COMPRESSED>
 void prefill(torch::Tensor ptrs, torch::Tensor meta, torch::Tensor rot,
              torch::Tensor lut, torch::Tensor q, torch::Tensor key,
              torch::Tensor value, torch::Tensor blocks, torch::Tensor output,
@@ -1227,9 +1280,10 @@ void prefill(torch::Tensor ptrs, torch::Tensor meta, torch::Tensor rot,
                     key.stride(2)};
 #define FY(P, FIRST, ROWS, NP)                                                \
   hipLaunchKernelGGL(                                                         \
-      (fused_y_kernel<P>), dim3(((ROWS) + 15) / 16, 4, NP), dim3(512), 0,     \
-      stream, ptrs.data_ptr<int64_t>(), meta.data_ptr<int64_t>(), nullptr,    \
-      rot.data_ptr<float>(), reinterpret_cast<const f4*>(lut.data_ptr()),     \
+      (fused_y_kernel<P, COMPRESSED>), dim3(((ROWS) + 15) / 16, 4, NP),       \
+      dim3(512), 0, stream, ptrs.data_ptr<int64_t>(),                         \
+      meta.data_ptr<int64_t>(), nullptr, rot.data_ptr<float>(),               \
+      reinterpret_cast<const f4*>(lut.data_ptr()),                            \
       reinterpret_cast<const BF16*>(q.data_ptr()), nullptr, nullptr,          \
       NP == 1 ? output.data_ptr<float>() : partial.data_ptr<float>(),         \
       (int)start, 1, (FIRST) + (ROWS), q.stride(0), 0, ml.data_ptr<float>(),  \
@@ -1258,21 +1312,25 @@ void prefill(torch::Tensor ptrs, torch::Tensor meta, torch::Tensor rot,
 #undef FY
   TORCH_CHECK(hipGetLastError() == hipSuccess, "tiled prefill launch failed");
 }
+template <bool COMPRESSED>
 torch::Tensor prefill_resources() {
   hipFuncAttributes fast, precise;
-  TORCH_CHECK(hipFuncGetAttributes(&fast, reinterpret_cast<const void*>(
-                                              fused_y_kernel<false>)) ==
-              hipSuccess);
-  TORCH_CHECK(hipFuncGetAttributes(&precise, reinterpret_cast<const void*>(
-                                                 fused_y_kernel<true>)) ==
-              hipSuccess);
+  TORCH_CHECK(hipFuncGetAttributes(
+                  &fast, reinterpret_cast<const void*>(
+                             fused_y_kernel<false, COMPRESSED>)) == hipSuccess);
+  TORCH_CHECK(
+      hipFuncGetAttributes(&precise, reinterpret_cast<const void*>(
+                                         fused_y_kernel<true, COMPRESSED>)) ==
+      hipSuccess);
   return torch::tensor({(int64_t)fast.numRegs, (int64_t)fast.localSizeBytes,
                         (int64_t)fast.sharedSizeBytes, (int64_t)precise.numRegs,
                         (int64_t)precise.localSizeBytes,
                         (int64_t)precise.sharedSizeBytes});
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("prefill", &prefill);
-  m.def("resources", &prefill_resources);
+  m.def("prefill", &prefill<false>);
+  m.def("prefill_pages", &prefill<true>);
+  m.def("resources", &prefill_resources<false>);
+  m.def("resources_pages", &prefill_resources<true>);
   m.def("select_parts", &select_parts);
 }

@@ -47,8 +47,10 @@ def load_paged_forge() -> Any:
 class PagedDecodePlan:
     """Trusted codec/job-builder output, retained through every queued reader.
 
-    owner_ptrs preserves Forge's eight-pointer record (last two entries unused).
-    Payload references must retain all allocations addressed by the first six.
+    owner_ptrs preserves Forge's eight-word record. Paged variants use the last
+    two words for the compressed table pointer and page size.
+    Payloads or immutable owners retain all addressed allocations. Page payloads
+    are validated at registration; launch checks only tables and shared banks.
     Jobs cover the full absolute context; suffix block tables start at prefix end.
     Native preparation must populate consistent, in-bounds jobs/meta before each
     submission. This type is not a validator for arbitrary raw device pointers.
@@ -64,6 +66,8 @@ class PagedDecodePlan:
     max_seq_len: int
     tile: int = 72
     chunk: int = 32
+    compressed_pages: bool = False
+    owners: tuple[object, ...] = ()
 
     def __post_init__(self) -> None:
         if self.batch <= 0 or self.max_seq_len <= 0:
@@ -236,7 +240,8 @@ def paged_decode(
         or statistics.sums.device != query.device
     ):
         raise ValueError("invalid statistics destination or reducer")
-    kernel.decode_split(
+    split = kernel.decode_split_pages if plan.compressed_pages else kernel.decode_split
+    split(
         plan.meta,
         plan.jobs,
         plan.rotary,

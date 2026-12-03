@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.agentic_kv.attention.backend import FORGE_DECODE_BINDINGS, ForgeMetadata
-from vllm.agentic_kv.attention.plans import ForgeBatchPlanner, ForgeHistoryLayer
+from vllm.agentic_kv.attention.plans import ForgeBatchPlanner, HistoryLayer
 from vllm.agentic_kv.history import HistoryDescriptor
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -43,9 +43,7 @@ class ResidentDecode:
         self.capacity_bytes = capacity_bytes
         self.max_entries = max_entries
         self.resident_bytes = 0
-        self._catalog: dict[
-            str, tuple[HistoryDescriptor, dict[str, ForgeHistoryLayer]]
-        ] = {}
+        self._catalog: dict[str, tuple[HistoryDescriptor, dict[str, HistoryLayer]]] = {}
         self._readers: dict[str, _Reader] = {}
         self._finished: set[str] = set()
         self._active: tuple[str, ...] = ()
@@ -53,7 +51,7 @@ class ResidentDecode:
     def register(
         self,
         descriptor: HistoryDescriptor,
-        layers: Mapping[str, ForgeHistoryLayer],
+        layers: Mapping[str, HistoryLayer],
         ready: torch.cuda.Event,
         reserved_bytes: int | None = None,
     ) -> int | None:
@@ -96,13 +94,13 @@ class ResidentDecode:
             and 0 < num_bytes <= self.capacity_bytes - self.resident_bytes
         )
 
-    def _resolve(self, descriptor: HistoryDescriptor) -> dict[str, ForgeHistoryLayer]:
+    def _resolve(self, descriptor: HistoryDescriptor) -> dict[str, HistoryLayer]:
         entry = self._catalog.get(descriptor.entry_id)
         if entry is None or entry[0] != descriptor:
             raise ValueError("advertised history is not resident on this worker")
         return entry[1]
 
-    def resolve(self, descriptor: HistoryDescriptor) -> Mapping[str, ForgeHistoryLayer]:
+    def resolve(self, descriptor: HistoryDescriptor) -> Mapping[str, HistoryLayer]:
         """Resolve a save's leased source while the connector retains its reader."""
         return self._resolve(descriptor)
 
@@ -189,7 +187,7 @@ class ResidentDecode:
             forge_requests = layer.num_forge_requests
             query_lengths = layer.forge_query_lengths
         assert lengths is not None
-        ordered: list[Mapping[str, ForgeHistoryLayer] | None] = []
+        ordered: list[Mapping[str, HistoryLayer] | None] = []
         for req_id in request_ids[:forge_requests]:
             descriptor = histories.get(req_id)
             if descriptor is None:

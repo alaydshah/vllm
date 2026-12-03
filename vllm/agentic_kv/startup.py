@@ -79,6 +79,9 @@ def install_worker(
     )
     device = caches[layer_names[0]].device
     codec_name = extra.get("resident_save_codec", "residual_only")
+    paged_history = extra.get("resident_compressed_pages", False)
+    if type(paged_history) is not bool or (paged_history and codec_name != "research"):
+        raise ValueError("resident_compressed_pages requires the research codec")
     if codec_name in ("append_only", "research"):
         bank_capacity = extra.get("resident_bank_max_anchors", 8)
         if type(bank_capacity) is not int or not 1 <= bank_capacity <= MAX_ANCHORS:
@@ -181,6 +184,7 @@ def install_worker(
             bank=bank,
             observations=observations,
             target=extra.get("research_target_ratio", 10),
+            paged_history=paged_history,
         )
     else:
         codec = ResidualCodec(layer_names, cos, sin, page, bank=bank)

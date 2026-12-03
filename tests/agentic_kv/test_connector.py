@@ -1590,8 +1590,9 @@ def test_tiled_budget_uses_native_decode_limit_and_bounded_prefill():
     assert prefill_gpu_bytes(832, 8) < 200 << 20
 
 
+@pytest.mark.parametrize("paged", [False, True])
 @pytest.mark.parametrize("page,parts", [(16, 1), (32, 128), (832, 2)])
-def test_tiled_prefill_causal_pages_and_mixed_owner_rows(page, parts):
+def test_tiled_prefill_causal_pages_and_mixed_owner_rows(page, parts, paged):
     """Causal means independently expose page, owner and query-offset mistakes."""
     from vllm.agentic_kv.attention.forge import load_paged_forge
     from vllm.agentic_kv.attention.plans import ForgeBatchPlanner
@@ -1614,6 +1615,12 @@ def test_tiled_prefill_causal_pages_and_mixed_owner_rows(page, parts):
         prefill_parts=parts,
     )
     history = {"layer": _constant_history_layer(prefix, 3, device)}
+    if paged:
+        from vllm.agentic_kv.attention.pages import PagedHistoryLayer, split_new_pages
+
+        history["layer"] = PagedHistoryLayer.append(
+            split_new_pages(history["layer"], page)
+        )
     # One dense query and one returning prefill in the Forge sub-batch.
     lengths = [1, end]
     binding = planner.build(lengths, [None, history], query_lengths=(1, count))["layer"]
@@ -1706,7 +1713,8 @@ def test_extension_reuses_compressed_prefix_without_reading_old_native_pages(wit
         torch.testing.assert_close(new_layer.v_codes[rows], full["layer"].v_codes[rows])
 
 
-def test_research_save_consumes_observations_and_forge_reads_sparse_corrections():
+@pytest.mark.parametrize("paged", [False, True])
+def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(paged):
     """Research selection and packet adaptation must agree with decoded attention."""
     device = _forge_device()
     from vllm.agentic_kv.append_only_bank import AppendOnlyBank
@@ -1731,6 +1739,7 @@ def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
         page,
         bank=bank,
         observations=observations,
+        paged_history=paged,
     )
     caches = {
         "layer": torch.randn((8, 4, page, 512), device=device, dtype=torch.bfloat16)
@@ -1752,7 +1761,10 @@ def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
     assert history is not None
     layer = history["layer"]
     layer.validate(n, device)
-    assert 0 < (layer.records[:, :, 2] >= 0).sum() < n * 4
+    records = (
+        torch.cat([p.records for p in layer.pages], dim=1) if paged else layer.records
+    )
+    assert 0 < (records[:, :, 2] >= 0).sum() < n * 4
     assert not hasattr(layer, "auxiliary")
     assert codec.receipts[-1]["layers"][0]["prefill_samples"] == 32
     planner = _forge_planner(device, 1, n + page)
@@ -1782,7 +1794,8 @@ def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
     codec.finish_save(job)
 
 
-def test_research_append_keeps_old_records_without_original_sources():
+@pytest.mark.parametrize("paged", [False, True])
+def test_research_append_keeps_old_records_without_original_sources(paged):
     """Only new rows are encoded; poisoned old native KV must never be read."""
     device = _forge_device()
     from vllm.agentic_kv.append_only_bank import AppendOnlyBank
@@ -1805,6 +1818,7 @@ def test_research_append_keeps_old_records_without_original_sources():
         page,
         bank=bank,
         observations=observations,
+        paged_history=paged,
     )
     caches = {
         "layer": torch.randn((9, 4, page, 512), device=device, dtype=torch.bfloat16)
@@ -1845,8 +1859,19 @@ def test_research_append_keeps_old_records_without_original_sources():
         assert not hasattr(layer, "auxiliary")
         if previous is not None:
             old = previous["layer"]
-            assert torch.equal(layer.records[:, :n], old.records)
-            for head in range(4):
+            if paged:
+                assert len(layer.pages) == len(old.pages) + 1
+                assert all(a is b for a, b in zip(layer.pages, old.pages))
+                assert not any(t is old.table for t in layer.tensors)
+                old = old.pages[0]
+                shared = layer.pages[0]
+                assert all(
+                    a.data_ptr() == b.data_ptr()
+                    for a, b in zip(shared.tensors, old.tensors)
+                )
+            else:
+                assert torch.equal(layer.records[:, :n], old.records)
+            for head in () if paged else range(4):
                 for data, offsets, prior, prior_offsets in (
                     (layer.k_codes, layer.k_bases, old.k_codes, old.k_bases),
                     (layer.v_codes, layer.v_bases, old.v_codes, old.v_bases),
@@ -1877,3 +1902,131 @@ def test_research_append_keeps_old_records_without_original_sources():
     assert codec.receipts[-1]["encoded_tokens"] == page
     assert codec.receipts[-1]["old_rows_reselected"] == 0
     assert codec.receipts[-1]["originals_archive"] is False
+
+
+@pytest.mark.parametrize("page", [16, 32, 832])
+def test_page_table_preserves_sparse_attention_and_shared_prefix_after_retirement(page):
+    """Page relocation must preserve decode, fast/precise prefill and ownership."""
+    from vllm.agentic_kv.attention.pages import PagedHistoryLayer, split_new_pages
+    from vllm.agentic_kv.attention.prefill import load_tiled_prefill
+    from vllm.agentic_kv.residual_codec import ResidualCodec, build_decode_lookup
+    from vllm.agentic_kv.save import SaveJob
+    from vllm.agentic_kv.worker import ResidentDecode
+
+    device = _forge_device()
+    torch.manual_seed(190)
+    n, queries, tail = 3 * page, 97, 133
+    maximum = n + tail + queries
+    cos = torch.ones((maximum, 32), device=device)
+    codec = ResidualCodec(("layer",), cos, torch.zeros_like(cos), page)
+    desc = HistoryDescriptor(
+        "flat", "bank", page, HistoryKey("test", page, n, b"prefix")
+    )
+    native = torch.randn((5, 4, page, 512), device=device, dtype=torch.bfloat16)
+    flat = codec.encode(SaveJob("A", desc, (2, 0, 4), 1 << 30), {"layer": native})[
+        "layer"
+    ]
+    # Unequal sparse correction patterns, including a head without any correction.
+    flat.records[0, :, 2:] = -1
+    flat.records[1:, ::3, 2] = -1
+    flat.records[1:, 1::4, 3] = -1
+    pages = split_new_pages(flat, page)
+    prior = PagedHistoryLayer.append(pages[:2])
+    paged = PagedHistoryLayer.append(pages[2:], prior)
+    assert all(a is b for a, b in zip(prior.pages, paged.pages))
+    old_payload = tuple(t.clone() for p in prior.pages for t in p.tensors)
+    planner = _forge_planner(
+        device,
+        queries,
+        maximum,
+        tiled_kernel=load_tiled_prefill(),
+        max_decode_batch=2,
+        prefill_parts=2,
+    )
+    planner.lookup.copy_(build_decode_lookup(device))
+    planner.rotary[:, 0:64:4] = planner.rotary[:, 1:64:4] = 0.0625 * np.log2(np.e)
+    planner.rotary[:, 64:66] = 0.0625 * np.log2(np.e)
+    resident = ResidentDecode("test", planner, capacity_bytes=1 << 30, max_entries=4)
+    old_desc = replace(
+        desc, entry_id="old", key=replace(desc.key, prefix_tokens=2 * page)
+    )
+    new_desc = replace(desc, entry_id="paged")
+    ready = torch.cuda.Event()
+    ready.record()
+    ready.synchronize()
+    assert resident.register(old_desc, {"layer": prior}, ready)
+    assert resident.register(new_desc, {"layer": paged}, ready)
+    resident.retire(old_desc)
+    del prior, pages
+    # Physical suffix pages are deliberately non-monotonic, with poisoned holes.
+    blocks = (tail + queries + page - 1) // page
+    storage = torch.randn(
+        (blocks + 3, page, 4, 512), device=device, dtype=torch.bfloat16
+    )
+    key, value = storage.split(256, dim=-1)
+    ids = torch.arange(blocks, 0, -1, device=device, dtype=torch.int32)[None]
+    for count, sample in ((1, False), (1, True), (queries, False)):
+        start = n + tail
+        q = torch.randn((count, 24, 256), device=device, dtype=torch.bfloat16)
+        results, captured = [], []
+        for history in ({"layer": flat}, resident.resolve(new_desc)):
+            binding = planner.build([start + count], [history], query_lengths=(count,))[
+                "layer"
+            ]
+            out = torch.empty_like(q)
+            if count == 1:
+                from vllm.agentic_kv.attention.forge import paged_decode
+
+                workspace, destination, reduction = binding.workspace, None, None
+                routes = binding.routes
+                if sample:
+                    from vllm.agentic_kv.attention.forge import DecodeWorkspace
+                    from vllm.agentic_kv.statistics.buffers import (
+                        StatisticsBuffers,
+                        StatisticsCapacity,
+                    )
+                    from vllm.agentic_kv.statistics.forge import load_forge_reduction
+
+                    workspace = DecodeWorkspace(workspace.plan, collect_statistics=True)
+                    destination = StatisticsBuffers(
+                        StatisticsCapacity(1, 1, 4, start + 1), device
+                    )
+                    destination.reset(0, start + 1)
+                    routes = torch.tensor(
+                        [[0, start + 1]], device=device, dtype=torch.int64
+                    )
+                    reduction = load_forge_reduction()
+                    captured.append(destination)
+                paged_decode(
+                    binding.kernel,
+                    workspace,
+                    q.view(1, 4, 6, 256),
+                    out.view(1, 4, 6, 256),
+                    key,
+                    value,
+                    ids,
+                    routes,
+                    statistics=destination,
+                    reduction=reduction,
+                )
+            else:
+                binding.forward(q, out, key, value, ids)
+            results.append(out)
+        torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+        if sample:
+            for field in ("sums", "counts", "flags"):
+                torch.testing.assert_close(
+                    getattr(captured[0], field),
+                    getattr(captured[1], field),
+                    rtol=0,
+                    atol=0,
+                )
+            assert not captured[1].flags.any()
+    with pytest.raises(ValueError, match="format"):
+        planner.build([n + 1, n + 1], [{"layer": flat}, {"layer": paged}])
+    for before, after in zip(
+        old_payload, (t for p in paged.pages[:2] for t in p.tensors)
+    ):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
+    resident.retire(new_desc)
+    assert resident.resident_bytes == 0

@@ -16,7 +16,7 @@ from vllm.agentic_kv.history import HistoryDescriptor
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
-    from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
+    from vllm.agentic_kv.attention.plans import HistoryLayer
     from vllm.agentic_kv.worker import ResidentDecode
 
 logger = init_logger(__name__)
@@ -40,7 +40,7 @@ class SaveCodec(Protocol):
 
     def encode(
         self, job: SaveJob, caches: Mapping[str, torch.Tensor]
-    ) -> Mapping[str, ForgeHistoryLayer] | None: ...
+    ) -> Mapping[str, HistoryLayer] | None: ...
 
 
 class ObservedSaveCodec(SaveCodec, Protocol):
@@ -63,13 +63,13 @@ class ExtendingSaveCodec(SaveCodec, Protocol):
         self,
         job: SaveJob,
         caches: Mapping[str, torch.Tensor],
-        base: Mapping[str, ForgeHistoryLayer],
-    ) -> Mapping[str, ForgeHistoryLayer] | None: ...
+        base: Mapping[str, HistoryLayer],
+    ) -> Mapping[str, HistoryLayer] | None: ...
 
 
 @dataclass(frozen=True)
 class SaveResult:
-    layers: Mapping[str, ForgeHistoryLayer] | None
+    layers: Mapping[str, HistoryLayer] | None
     ready: torch.cuda.Event
 
 

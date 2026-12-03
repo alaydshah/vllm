@@ -16,6 +16,7 @@ from vllm.agentic_kv.attention.forge import (
     DecodeWorkspace,
     PagedDecodePlan,
 )
+from vllm.agentic_kv.attention.pages import PagedHistoryLayer
 from vllm.agentic_kv.attention.prefill import (
     PrefillScratch,
     TiledBinding,
@@ -44,6 +45,32 @@ class ForgeHistoryLayer:
     bank_v: torch.Tensor
     k_bases: tuple[int, int, int, int]
     v_bases: tuple[int, int, int, int]
+
+    @property
+    def prefix_tokens(self) -> int:
+        return self.records.shape[1]
+
+    @property
+    def launch_tensors(self) -> tuple[torch.Tensor, ...]:
+        return self.tensors
+
+    @property
+    def pointers(self) -> tuple[int, ...]:
+        return tuple(t.data_ptr() for t in self.tensors) + (0, 0)
+
+    def head_offsets(self, head: int) -> tuple[int, int, int, int]:
+        return (
+            head * self.prefix_tokens,
+            self.k_bases[head] * 64,
+            self.v_bases[head] * 68,
+            self.k_bases[head],
+        )
+
+    def correction_count(self, key: bool, head: int = 0) -> int:
+        bases = self.k_bases if key else self.v_bases
+        data = self.k_codes if key else self.v_codes
+        end = bases[head + 1] if head < 3 else len(data)
+        return end - bases[head] - 1
 
     @property
     def tensors(self) -> tuple[torch.Tensor, ...]:
@@ -85,6 +112,16 @@ class ForgeHistoryLayer:
             for t, dtype, alignment in zip(self.tensors, dtypes, (16, 1, 4, 4, 16, 16))
         ):
             raise ValueError("invalid resident Forge tensor layout")
+
+
+HistoryLayer = ForgeHistoryLayer | PagedHistoryLayer
+
+
+def _uses_compressed_pages(histories, name: str) -> bool:
+    formats = {isinstance(h[name], PagedHistoryLayer) for h in histories if h}
+    if len(formats) > 1:
+        raise ValueError("history format must be consistent within a worker batch")
+    return True in formats
 
 
 class ForgeBatchPlanner:
@@ -178,7 +215,7 @@ class ForgeBatchPlanner:
     def build(
         self,
         lengths: Sequence[int],
-        histories: Sequence[Mapping[str, ForgeHistoryLayer] | None],
+        histories: Sequence[Mapping[str, HistoryLayer] | None],
         *,
         query_lengths: tuple[int, ...] | None = None,
     ) -> dict[str, DecodeBinding | TiledBinding]:
@@ -215,7 +252,7 @@ class ForgeBatchPlanner:
         if torch.cuda.current_stream(self.device) != self.stream:
             raise RuntimeError("Forge batch must use the planner's model stream")
         prefixes = [
-            next(iter(h.values())).records.shape[1] if h is not None else 0
+            next(iter(h.values())).prefix_tokens if h is not None else 0
             for h in histories
         ]
         if any(n <= p or p > len(self.rotary) for n, p in zip(lengths, prefixes)):
@@ -238,7 +275,7 @@ class ForgeBatchPlanner:
                 name, histories, lengths, prefixes, counts, meta, pointers, jobs
             )
             payloads = tuple(
-                t for h in histories if h is not None for t in h[name].tensors
+                t for h in histories if h is not None for t in h[name].launch_tensors
             )
             plan = PagedDecodePlan(
                 meta=gpu[: rows * 10].view(rows, 10),
@@ -250,6 +287,8 @@ class ForgeBatchPlanner:
                 batch=batch,
                 max_seq_len=max(lengths),
                 tile=_TILE,
+                owners=tuple(h[name] for h in histories if h),
+                compressed_pages=_uses_compressed_pages(histories, name),
             )
             workspace = DecodeWorkspace(
                 plan, collect_statistics=False, scratch=self._scratch
@@ -272,9 +311,7 @@ class ForgeBatchPlanner:
             or torch.cuda.current_stream(self.device) != self.stream
         ):
             raise ValueError("invalid tiled Forge batch")
-        prefixes = [
-            next(iter(h.values())).records.shape[1] if h else 0 for h in histories
-        ]
+        prefixes = [next(iter(h.values())).prefix_tokens if h else 0 for h in histories]
         if any(
             not 0 < n <= self.max_seq_len or n - count < prefix
             for n, count, prefix in zip(lengths, query_lengths, prefixes)
@@ -308,23 +345,24 @@ class ForgeBatchPlanner:
                 zip(histories, prefixes, lengths)
             ):
                 layer = (history if history is not None else dummy)[name]
-                bases = [tensor.data_ptr() for tensor in layer.tensors]
+                bases = layer.pointers
                 for head in range(_HEADS):
+                    record, kbytes, vbytes, kbase = layer.head_offsets(head)
                     row = request * _HEADS + head
-                    ptrs[row, :6] = bases
+                    ptrs[row] = bases
                     meta[row] = (
-                        head * prefix,
+                        record,
                         prefix,
                         end - prefix,
                         head * layer.bank_k.shape[1] * 256,
-                        layer.k_bases[head] * 64,
-                        layer.v_bases[head] * 68,
+                        kbytes,
+                        vbytes,
                         0,
                         0,
                         0,
-                        layer.k_bases[head],
+                        kbase,
                     )
-            payloads = tuple(t for h in histories if h for t in h[name].tensors)
+            payloads = tuple(t for h in histories if h for t in h[name].launch_tensors)
             plan = TiledPrefillPlan(
                 gpu[: rows * 10].view(rows, 10),
                 gpu[rows * 10 :].view(rows, 8),
@@ -333,6 +371,8 @@ class ForgeBatchPlanner:
                 payloads,
                 batch,
                 max(lengths),
+                owners=tuple(h[name] for h in histories if h),
+                compressed_pages=_uses_compressed_pages(histories, name),
             )
             result[name] = TiledBinding(
                 self.tiled_kernel,
@@ -362,22 +402,23 @@ class ForgeBatchPlanner:
             zip(histories, lengths, prefixes, counts)
         ):
             layer = history[name] if history is not None else dummy
-            base_ptrs = [tensor.data_ptr() for tensor in layer.tensors]
+            base_ptrs = layer.pointers
             split = self._split_ids[:count]
             for head in range(_HEADS):
+                record, kbytes, vbytes, kbase = layer.head_offsets(head)
                 bh = row * _HEADS + head
-                pointers[bh, :6] = base_ptrs
+                pointers[bh] = base_ptrs
                 meta[bh] = (
-                    head * prefix,
+                    record,
                     prefix,
                     length - prefix,
                     0,
-                    layer.k_bases[head] * 64,
-                    layer.v_bases[head] * 68,
+                    kbytes,
+                    vbytes,
                     0,
                     first_job,
                     count,
-                    layer.k_bases[head],
+                    kbase,
                 )
                 part = jobs[first_job : first_job + count]
                 part[:, 0] = bh
@@ -387,10 +428,10 @@ class ForgeBatchPlanner:
                 part[:, 4] = prefix
                 part[:, 5] = length
                 part[:, 6:10] = (
-                    head * prefix,
-                    layer.k_bases[head] * 64,
-                    layer.v_bases[head] * 68,
-                    layer.k_bases[head],
+                    record,
+                    kbytes,
+                    vbytes,
+                    kbase,
                 )
                 part[:, 10] = head * layer.bank_k.shape[1] * 256
                 part[:, 12] = first_job + split

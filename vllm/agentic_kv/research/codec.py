@@ -4,8 +4,8 @@
 
 Published anchors, parent/scale records and correction choices never change.
 Research ranking applies only to newly eligible whole pages while native delayed
-free retains their exact source. Old compressed bytes are copied unchanged;
-compressed-page indirection can replace those copies independently.
+free retains their exact source. The optional paged format retains old payloads
+and encodes only the new span.
 """
 
 import json
@@ -15,6 +15,7 @@ from typing import Any
 import torch
 
 from vllm.agentic_kv.append_only_bank import AppendOnlyBank
+from vllm.agentic_kv.attention.pages import PagedHistoryLayer, split_new_pages
 from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
 from vllm.agentic_kv.research import admission, gpu_codec
 from vllm.agentic_kv.research.allocation import apportion, worker_choose
@@ -32,10 +33,11 @@ class ResearchCodec(ResidualCodec):
 
     bank: AppendOnlyBank
 
-    def __init__(self, *args, observations, target=10, **kwargs):
+    def __init__(self, *args, observations, target=10, paged_history=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.observations = observations
         self.target = target
+        self.paged_history = paged_history
         self.pending = None
         self.receipts: deque[dict[str, Any]] = deque(maxlen=64)
 
@@ -69,6 +71,9 @@ class ResearchCodec(ResidualCodec):
             4 * prefix_tokens * 16
             + 4 * (budget.key_quotas[0] + budget.value_quotas[0] + 2) * 68
         )
+        if self.paged_history:
+            # Four head descriptors and K/V dummy correction rows per page.
+            packet += (prefix_tokens // self.block_size) * (128 + 4 * 136)
         return len(self.layers) * (packet + 8192 * self.bank.capacity)
 
     def _exact_positions(self, job, native, head, positions):
@@ -86,6 +91,18 @@ class ResearchCodec(ResidualCodec):
 
     def _decoded(self, old, head, begin, end, plane):
         """Bounded reconstruction for probability replay, never an originals cache."""
+        if isinstance(old, PagedHistoryLayer):
+            pieces = []
+            while begin < end:
+                index, offset = divmod(begin, old.page_size)
+                stop = min(end, (index + 1) * old.page_size)
+                pieces.append(
+                    self._decoded(
+                        old.pages[index], head, offset, offset + stop - begin, plane
+                    )
+                )
+                begin = stop
+            return torch.cat(pieces)
         records = old.records[head, begin:end]
         word, scales = records[:, 0], records[:, 1]
         key = plane == "key"
@@ -111,7 +128,7 @@ class ResearchCodec(ResidualCodec):
     def _attention_key(self, job, native, old, head):
         # At most one head of K (64 MiB at 64K), inside encoder workspace.
         count = job.source_tokens
-        base = 0 if old is None else old.records.shape[1]
+        base = 0 if old is None else old.prefix_tokens
         keys = torch.empty((count, 256), device=native.device, dtype=torch.float32)
         if old is not None:
             for begin in range(0, base, 256):
@@ -148,7 +165,7 @@ class ResearchCodec(ResidualCodec):
             raise ValueError("published boundary exceeds sampled observation coverage")
         if prefix > prompt_end:
             prefill[:, prompt_end:prefix] = decode[:, prompt_end:prefix]
-        base = 0 if old is None else old.records.shape[1]
+        base = 0 if old is None else old.prefix_tokens
         moments = prefill[:, base:prefix].clone()
         if (
             not torch.isfinite(moments).all()
@@ -187,7 +204,7 @@ class ResearchCodec(ResidualCodec):
 
     def _packet(self, heads, old):
         added = heads[0]["stream"]["kp"].numel()
-        base = 0 if old is None else old.records.shape[1]
+        base = 0 if old is None else old.prefix_tokens
         records = torch.empty(
             (4, base + added, 4), device=self.anchor.device, dtype=torch.int32
         )
@@ -265,7 +282,7 @@ class ResearchCodec(ResidualCodec):
             [prefix], self.bank.capacity, apportion, target=self.target
         )
         first = self.bank.size == 0
-        layers = {}
+        layers: dict[str, ForgeHistoryLayer | PagedHistoryLayer] = {}
         summaries = []
         for layer, name in enumerate(self.layers):
             old = None if base is None else base[name]
@@ -276,8 +293,8 @@ class ResearchCodec(ResidualCodec):
                 self._seed(name, job, caches[name], moments)
             bk, bv = self.bank.layers[name]
             bk = self.bank.unpack_key(bk)
-            old_k = 0 if old is None else old.k_bases[1] - old.k_bases[0] - 1
-            old_v = 0 if old is None else old.v_bases[1] - old.v_bases[0] - 1
+            old_k = 0 if old is None else old.correction_count(True)
+            old_v = 0 if old is None else old.correction_count(False)
             qk = min(added, max(0, budget.key_quotas[0] - old_k))
             qv = min(added, max(0, budget.value_quotas[0] - old_v))
             heads = []
@@ -320,7 +337,9 @@ class ResearchCodec(ResidualCodec):
                         quota_v=qv,
                     )
                 )
-            records, kcodes, vcodes, kscale, kbases, vbases = self._packet(heads, old)
+            records, kcodes, vcodes, kscale, kbases, vbases = self._packet(
+                heads, None if self.paged_history else old
+            )
             if (
                 not torch.isfinite(kscale).all()
                 or not torch.isfinite(
@@ -328,7 +347,7 @@ class ResearchCodec(ResidualCodec):
                 ).all()
             ):
                 raise ValueError("nonfinite research correction payload")
-            layers[name] = ForgeHistoryLayer(
+            encoded = ForgeHistoryLayer(
                 records,
                 kcodes,
                 vcodes,
@@ -338,6 +357,13 @@ class ResearchCodec(ResidualCodec):
                 kbases,
                 vbases,
             )
+            layers[name] = encoded
+            if self.paged_history:
+                if old is not None and not isinstance(old, PagedHistoryLayer):
+                    raise ValueError("cannot extend flat history in paged mode")
+                layers[name] = PagedHistoryLayer.append(
+                    split_new_pages(encoded, self.block_size), old
+                )
             totals = moments.sum((0, 2)).tolist()
             summaries.append(
                 dict(
@@ -363,6 +389,8 @@ class ResearchCodec(ResidualCodec):
             policy="append-only-research-per-token",
             producer="captured-query-background-replay",
             originals_archive=False,
+            compressed_layout="paged" if self.paged_history else "flat",
+            old_payload_bytes_copied=0 if self.paged_history else None,
             old_rows_reselected=0,
         )
         self.receipts.append(receipt)

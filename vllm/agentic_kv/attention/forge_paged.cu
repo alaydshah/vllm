@@ -293,6 +293,8 @@ struct Owner {  // wave-uniform per-(owner, head) state hoisted out of the token
   uint32_t koff,
       voff;  // 32-bit offsets of this (owner, head) inside the shared streams
   int n, head;
+  const int64_t* compressed;
+  int compressed_size;
   const int32_t* blocks;
   NativePages pages;
 };
@@ -359,6 +361,33 @@ __device__ __forceinline__ Record load_record_readonly(const Record* base,
                 __ushort_as_half((uint16_t)(b >> 16)),
                 (int32_t)c,
                 (int32_t)d};
+}
+
+#include "compressed_pages.cuh"
+
+template <bool COMPRESSED>
+__device__ __forceinline__ Owner page_owner(const Owner& owner, int pos) {
+  Owner o = owner;
+  if constexpr (COMPRESSED) {
+    if (pos < o.n) {
+      const auto page = compressed_page(
+          o.compressed, compressed_index(pos, o.compressed_size));
+      o.records = page.records;
+      o.rk = make_rsrc(page.key);
+      o.rv = make_rsrc(page.value);
+      o.vres = page.value;
+      o.kscale = page.scales;
+      o.koff = o.voff = 0;
+    }
+  }
+  return o;
+}
+template <bool COMPRESSED>
+__device__ __forceinline__ int record_position(const Owner& o, int pos) {
+  if constexpr (COMPRESSED) {
+    return compressed_offset(pos, o.compressed_size);
+  }
+  return pos;
 }
 
 // One memory round trip per token: every per-token load (residual code bytes,
@@ -582,7 +611,7 @@ __global__ void pack_kernel(Record* dst, const int32_t* pk, const int32_t* pv,
 //   0 bh  1 split  2 begin  3 end  4 n  5 length  6 record_base  7 koff  8 voff
 //   9 kscale_base 10 bank_off (floats)  11 toff  12 prow  13..15 unused
 constexpr int JOB_STRIDE = 16;
-template <bool SAMPLE, int PAGE_SIZE>
+template <bool SAMPLE, int PAGE_SIZE, bool COMPRESSED = false>
 __device__ __forceinline__ void split_body(
     const int64_t* __restrict__ meta, const int32_t* __restrict__ jobs,
     const float* __restrict__ rot, const BF16* __restrict__ query,
@@ -693,14 +722,28 @@ __device__ __forceinline__ void split_body(
   const float* bv = reinterpret_cast<const float*>(scalar_ptr[5]);
 
   Owner o;
-  o.records = records + jb[6];
   o.n = n;
-  o.vres = vres_all;
-  o.koff = (uint32_t)jb[7];
-  o.voff = (uint32_t)jb[8];
-  o.kscale = kscale_all + jb[9];
-  o.rk = make_rsrc(kres_all);
-  o.rv = make_rsrc(vres_all);
+  o.compressed = nullptr;
+  o.compressed_size = 0;
+  if constexpr (COMPRESSED) {
+    o.compressed_size = (int)scalar_ptr[7];
+    o.compressed = reinterpret_cast<const int64_t*>(scalar_ptr[6]) +
+                   (bh % 4) * (n / o.compressed_size) * 4;
+    o.records = nullptr;
+    o.vres = nullptr;
+    o.kscale = nullptr;
+    o.koff = o.voff = 0;
+    o.rk = make_rsrc(static_cast<const uint8_t*>(nullptr));
+    o.rv = make_rsrc(static_cast<const uint8_t*>(nullptr));
+  } else {
+    o.records = records + jb[6];
+    o.vres = vres_all;
+    o.koff = (uint32_t)jb[7];
+    o.voff = (uint32_t)jb[8];
+    o.kscale = kscale_all + jb[9];
+    o.rk = make_rsrc(kres_all);
+    o.rv = make_rsrc(vres_all);
+  }
   o.rbk = make_rsrc_rows(bk + jb[10], 16);
   o.rbv = make_rsrc_rows(bv + jb[10], 16);
   o.rrot = make_rsrc(rot);
@@ -729,18 +772,38 @@ __device__ __forceinline__ void split_body(
   const bool store_lane = (lane & 7) == 0;
   const uint32_t sc_base = (uint32_t)(bh * score_stride * 32);
   int pos = begin + wave;
+  Owner current = page_owner<COMPRESSED>(o, pos);
+  int local = record_position<COMPRESSED>(o, pos);
+  int page_end = n;
+  if constexpr (COMPRESSED) {
+    page_end = pos - local + o.compressed_size;
+  }
   Record r = Record{0, 0, __half(), __half(), -1, -1};
-  if (pos < n) r = load_record_readonly(o.records, pos);
+  if (pos < n) r = load_record_readonly(current.records, local);
   for (; pos < end; pos += 4) {
     Record rn = r;
     const int pn = pos + 4;
-    if (pn < n)
-      rn = load_record_readonly(
-          o.records, pn);  // wave-uniform prefetch of the next record
+    bool crossing = false;
+    if constexpr (COMPRESSED) {
+      crossing = pn < n && pn >= page_end;
+    }
+    // Keep one set of stream resources live. At page transitions the next
+    // record is fetched after token(), rather than retaining two Owners.
+    if (pn < n && !crossing)
+      rn = load_record_readonly(current.records, local + 4);
     float k[4], v[4];
-    token<PAGE_SIZE>(o, r, reinterpret_cast<const f4*>(ktab),
+    token<PAGE_SIZE>(current, r, reinterpret_cast<const f4*>(ktab),
                      reinterpret_cast<const f4*>(vtab), pos, lane, offr, sg, k,
                      v);
+    local += 4;
+    if constexpr (COMPRESSED) {
+      if (crossing) {
+        current = page_owner<COMPRESSED>(o, pn);
+        local -= o.compressed_size;
+        page_end += o.compressed_size;
+        rn = load_record_readonly(current.records, local);
+      }
+    }
     r = rn;
     token_accumulate<SAMPLE>(k, v, qp, value, m_ref, denom, lane, store_lane,
                              sc_base, pos, scores, sample_owner);
@@ -803,9 +866,9 @@ __device__ __forceinline__ void split_body(
       owner_ptrs, pages, routes
 // Let the compiler balance occupancy against native-page addressing state.
 // Forcing six waves per SIMD spills values used by both token paths.
-template <bool SAMPLE, int PAGE_SIZE>
+template <bool SAMPLE, int PAGE_SIZE, bool COMPRESSED = false>
 __global__ void __launch_bounds__(256) split_kernel(SPLIT_ARGS) {
-  split_body<SAMPLE, PAGE_SIZE>(SPLIT_PASS);
+  split_body<SAMPLE, PAGE_SIZE, COMPRESSED>(SPLIT_PASS);
 }
 
 constexpr int MAX_SPLITS =
@@ -962,6 +1025,7 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+template <bool COMPRESSED>
 void decode_split(torch::Tensor meta, torch::Tensor jobs, torch::Tensor rot,
                   torch::Tensor q, torch::Tensor lut, torch::Tensor partial,
                   torch::Tensor ml, torch::Tensor scores,
@@ -980,9 +1044,10 @@ void decode_split(torch::Tensor meta, torch::Tensor jobs, torch::Tensor rot,
                     key.stride(2)};
 #define LAUNCH(SAMPLE, PAGE_SIZE)                                            \
   hipLaunchKernelGGL(                                                        \
-      (split_kernel<SAMPLE, PAGE_SIZE>), dim3(jobs.size(0)), dim3(256), 0,   \
-      stream, meta.data_ptr<int64_t>(), jobs.data_ptr<int32_t>(),            \
-      rot.data_ptr<float>(), reinterpret_cast<const BF16*>(q.data_ptr()),    \
+      (split_kernel<SAMPLE, PAGE_SIZE, COMPRESSED>), dim3(jobs.size(0)),     \
+      dim3(256), 0, stream, meta.data_ptr<int64_t>(),                        \
+      jobs.data_ptr<int32_t>(), rot.data_ptr<float>(),                       \
+      reinterpret_cast<const BF16*>(q.data_ptr()),                           \
       reinterpret_cast<const float4*>(lut.data_ptr()),                       \
       reinterpret_cast<uint32_t*>(partial.data_ptr()), ml.data_ptr<float>(), \
       scores.data_ptr<float>(), scores.size(1), tile,                        \
@@ -1049,7 +1114,25 @@ void decode_combine(torch::Tensor meta, torch::Tensor q, torch::Tensor partial,
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+torch::Tensor decode_resources() {
+  hipFuncAttributes flat, paged, generic;
+  TORCH_CHECK(hipFuncGetAttributes(
+                  &flat, reinterpret_cast<const void*>(
+                             split_kernel<false, 32, false>)) == hipSuccess);
+  TORCH_CHECK(hipFuncGetAttributes(
+                  &paged, reinterpret_cast<const void*>(
+                              split_kernel<false, 32, true>)) == hipSuccess);
+  TORCH_CHECK(hipFuncGetAttributes(
+                  &generic, reinterpret_cast<const void*>(
+                                split_kernel<false, 0, true>)) == hipSuccess);
+  return torch::tensor({(int64_t)flat.numRegs, (int64_t)flat.localSizeBytes,
+                        (int64_t)paged.numRegs, (int64_t)paged.localSizeBytes,
+                        (int64_t)generic.numRegs,
+                        (int64_t)generic.localSizeBytes});
+}
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("decode_split", &decode_split);
+  m.def("resources", &decode_resources);
+  m.def("decode_split", &decode_split<false>);
+  m.def("decode_split_pages", &decode_split<true>);
   m.def("decode_combine", &decode_combine);
 }
