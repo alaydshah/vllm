@@ -68,7 +68,7 @@ def _budget_config(**extra):
 def test_bank_budget_derives_history_after_workspace_and_rejects_overcommit():
     from vllm.agentic_kv.memory import bank_memory_plan
 
-    plan = bank_memory_plan(_budget_config())
+    plan = bank_memory_plan(_budget_config(resident_tiled_prefill=False))
     assert plan.history_bytes + plan.workspace_bytes == 15 << 30
     assert plan.capacity.queries == 832
     plan.validate_layout(16, 832)
@@ -78,7 +78,9 @@ def test_bank_budget_derives_history_after_workspace_and_rejects_overcommit():
     with pytest.raises(ValueError, match="geometry"):
         large_bank.validate_layout(16, 832)
     with pytest.raises(ValueError, match="history bytes"):
-        bank_memory_plan(_budget_config(history_capacity_bytes=4 << 30))
+        bank_memory_plan(
+            _budget_config(history_capacity_bytes=4 << 30, resident_tiled_prefill=False)
+        )
 
 
 @pytest.mark.parametrize("reservation", [None, True, -1, 21 << 30])
@@ -125,6 +127,7 @@ def setup():
         prefill_queries=1,
         save_tokens=0,
         gdn=False,
+        retain_gdn=False,
     ):
         heads, size, dtype = (
             (4, 256, torch.bfloat16) if forge else (1, 1, torch.float32)
@@ -169,6 +172,7 @@ def setup():
                     "resident_save_max_tokens": save_tokens,
                     "resident_save_candidate_bytes": 13_000 if save_tokens else 0,
                     "resident_gdn_max_checkpoints": int(gdn),
+                    "resident_retain_gdn_checkpoints": retain_gdn,
                 },
             ),
             use_v2_model_runner=True,
@@ -314,6 +318,84 @@ def test_hybrid_checkpoint_is_reclaimable_after_save_and_rechecked_on_retry(setu
     assert manager.allocate_slots(pending, 16) is not None
     admission.shutdown()
     assert newest.ref_cnt == 0
+
+
+def test_retained_checkpoint_replacement_waits_for_readers_and_worker_disposal(setup):
+    connector, manager, _, _ = setup(
+        20,
+        forge=True,
+        gdn=True,
+        retain_gdn=True,
+        save_tokens=48,
+        prefill_queries=4,
+    )
+    gdn = connector._gdn
+
+    def save(name, count):
+        req = request(name, list(range(count + 3)))
+        for position in range(0, count, 16):
+            req.num_computed_tokens = position
+            manager.new_step_starts()
+            assert manager.allocate_slots(req, 16) is not None
+            gdn.capture(name, manager.take_boundary_state_offloads()[name])
+        req.num_computed_tokens = count
+        req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        assert connector.request_finished_all_groups(req, manager.get_block_ids(name))[
+            0
+        ]
+        descriptor = connector._pending_save.descriptor
+        checkpoint = gdn.captured[name]
+        connector.update_connector_output(
+            KVConnectorOutput(
+                finished_sending={name},
+                kv_connector_worker_meta=AgenticKVReady(((descriptor, 100),)),
+            )
+        )
+        manager.free(req)
+        return descriptor, checkpoint
+
+    old, old_checkpoint = save("first", 32)
+    block = old_checkpoint.blocks[1]
+    assert block.ref_cnt == 1
+    assert block not in manager.block_pool.free_block_queue.get_all_free_blocks()
+    reader = connector.history_store.acquire("reader", old.entry_id)
+    new, new_checkpoint = save("second", 48)
+    assert old.entry_id in gdn.published and new.entry_id in gdn.published
+    assert block.ref_cnt == new_checkpoint.blocks[1].ref_cnt == 1
+    assert connector.history_store.acquire("late", old.entry_id) is None
+    assert (
+        connector.build_connector_meta(SchedulerOutput.make_empty()).retired_histories
+        == ()
+    )
+    connector.history_store.release(reader)
+    metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
+    assert metadata.retired_histories == (old,)
+    # Retention is released only after worker disposal acknowledges GPU safety.
+    assert block.ref_cnt == 1 and connector.history_store.resident_bytes == 200
+    connector.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=AgenticKVReady((), disposed=(old,)),
+        )
+    )
+    assert block.ref_cnt == 0 and connector.history_store.resident_bytes == 100
+    connector.shutdown()
+    assert new_checkpoint.blocks[1].ref_cnt == 0
+
+
+def test_retention_budget_rejects_pins_that_consume_native_admission_headroom(setup):
+    from vllm.agentic_kv.gdn import ResidentGDN
+
+    _, manager, _, _ = setup(20, forge=True, gdn=True, save_tokens=32)
+    with pytest.raises(ValueError, match="headroom"):
+        ResidentGDN(
+            manager.block_pool,
+            (1,),
+            4,
+            16,
+            48,
+            published_capacity=5,
+            native_headroom=11,
+        )
 
 
 def test_failed_native_admission_retries_same_lease_and_defers_release(setup):
@@ -508,7 +590,7 @@ def _constant_history_layer(prefix, value, device):
     )
 
 
-def _forge_planner(device, max_batch, max_seq_len):
+def _forge_planner(device, max_batch, max_seq_len, **kwargs):
     from vllm.agentic_kv.attention.forge import load_paged_forge
     from vllm.agentic_kv.attention.plans import ForgeBatchPlanner
 
@@ -520,6 +602,7 @@ def _forge_planner(device, max_batch, max_seq_len):
         max_batch=max_batch,
         max_seq_len=max_seq_len,
         copy_slots=2,
+        **kwargs,
     )
 
 
@@ -961,8 +1044,9 @@ def test_native_finish_saves_pages_and_returning_turn_reads_history(
 
 @pytest.mark.parametrize("aiter", [False, True], ids=["triton", "aiter-unified"])
 @pytest.mark.parametrize("prefill_queries", [1, 3])
+@pytest.mark.parametrize("tiled", [False, True], ids=["decode-expanded", "tiled"])
 def test_native_returning_prefill_decode_and_cancellation(
-    setup, monkeypatch, aiter, prefill_queries
+    setup, monkeypatch, aiter, prefill_queries, tiled
 ):
     """A returning prompt attends causally, then decodes beside dense prefill."""
     device = _forge_device()
@@ -1024,9 +1108,14 @@ def test_native_returning_prefill_decode_and_cancellation(
         page,
         HistoryKey("test-engine", page, page, req.block_hashes[0]),
     )
+    from vllm.agentic_kv.attention.prefill import load_tiled_prefill
+
+    planner_options = (
+        {"tiled_kernel": load_tiled_prefill(), "max_decode_batch": 2} if tiled else {}
+    )
     resident = ResidentDecode(
         "test-engine",
-        _forge_planner(device, 2 * prefill_queries, 256),
+        _forge_planner(device, 2 * prefill_queries, 256, **planner_options),
         capacity_bytes=16_000,
         max_entries=2,
     )
@@ -1436,3 +1525,132 @@ def test_append_only_bank_preserves_published_history_across_saves():
         torch.testing.assert_close(
             read(history), expected.to(native.dtype), rtol=0.01, atol=0.01
         )
+
+
+def test_tiled_budget_uses_native_decode_limit_and_bounded_prefill():
+    from vllm.agentic_kv.memory import bank_memory_plan, prefill_gpu_bytes
+
+    legacy = bank_memory_plan(_budget_config(resident_tiled_prefill=False))
+    tiled = bank_memory_plan(_budget_config())
+    assert tiled.capacity.queries == 2
+    assert tiled.prefill_queries == 832
+    assert tiled.workspace_bytes < 1 << 30
+    assert legacy.capacity.queries == 832
+    assert tiled.history_bytes + tiled.workspace_bytes == 15 << 30
+    assert prefill_gpu_bytes(832, 8) < 200 << 20
+
+
+@pytest.mark.parametrize("page,parts", [(16, 1), (32, 128), (832, 2)])
+def test_tiled_prefill_causal_pages_and_mixed_owner_rows(page, parts):
+    """Causal means independently expose page, owner and query-offset mistakes."""
+    from vllm.agentic_kv.attention.forge import load_paged_forge
+    from vllm.agentic_kv.attention.plans import ForgeBatchPlanner
+    from vllm.agentic_kv.attention.prefill import load_tiled_prefill
+
+    device = _forge_device()
+    count, prior = 33, 5
+    prefix = page
+    end = prefix + prior + count
+    planner = ForgeBatchPlanner(
+        load_paged_forge(),
+        ("layer",),
+        torch.zeros((end, 68), device=device),
+        torch.zeros((512, 4), device=device),
+        max_batch=count + 1,
+        max_seq_len=end,
+        copy_slots=2,
+        tiled_kernel=load_tiled_prefill(),
+        max_decode_batch=2,
+        prefill_parts=parts,
+    )
+    history = {"layer": _constant_history_layer(prefix, 3, device)}
+    # One dense query and one returning prefill in the Forge sub-batch.
+    lengths = [1, end]
+    binding = planner.build(lengths, [None, history], query_lengths=(1, count))["layer"]
+    pages = (prior + count + page - 1) // page
+    cache = torch.full(
+        (pages + 3, 4, page, 512), float("nan"), device=device, dtype=torch.bfloat16
+    )
+    key, value = cache.transpose(1, 2).split(256, dim=-1)
+    key.zero_()
+    ids = torch.arange(pages, 0, -1, device=device, dtype=torch.int32)
+    table = torch.full((count + 1, pages + 2), -1, device=device, dtype=torch.int32)
+    table[0, 0] = pages + 1
+    value[pages + 1, 0] = 7
+    table[1:, :pages] = ids
+    for pos in range(prior + count):
+        value[ids[pos // page], pos % page] = pos + 1
+    q = torch.zeros((count + 1, 24, 256), device=device, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    binding.forward(q, out, key, value, table)
+    expected = torch.tensor(
+        [
+            (prefix * 3 + (prior + i + 1) * (prior + i + 2) / 2)
+            / (prefix + prior + i + 1)
+            for i in range(count)
+        ],
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    torch.testing.assert_close(out[0], torch.full_like(out[0], 7), rtol=0, atol=0)
+    torch.testing.assert_close(
+        out[1:], expected[:, None, None].expand_as(out[1:]), rtol=0.008, atol=0.01
+    )
+    # Queued reuse must not overwrite metadata still needed by the previous launch.
+    again = planner.build(lengths, [None, history], query_lengths=(1, count))["layer"]
+    replay = torch.empty_like(out)
+    again.forward(q, replay, key, value, table)
+    torch.testing.assert_close(out, replay, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("with_bank", [False, True])
+def test_extension_reuses_compressed_prefix_without_reading_old_native_pages(with_bank):
+    from vllm.agentic_kv.append_only_bank import AppendOnlyBank
+    from vllm.agentic_kv.residual_codec import ResidualCodec
+    from vllm.agentic_kv.save import SaveJob
+
+    device = torch.device("cpu")
+    page = 16
+    torch.manual_seed(42)
+    angles = torch.arange(32, dtype=torch.float32)[:, None].expand(32, 32) / 100
+    bank = AppendOnlyBank(("layer",), 2, device) if with_bank else None
+    codec = ResidualCodec(("layer",), angles.cos(), angles.sin(), page, bank=bank)
+    cache = torch.randn((2, 4, page, 512), dtype=torch.bfloat16)
+    old_desc = HistoryDescriptor(
+        "old", "old", page, HistoryKey("test", page, page, b"a")
+    )
+    old = codec.encode(SaveJob("first", old_desc, (0,), 100_000), {"layer": cache})
+    assert old is not None
+    before = tuple(t.clone() for t in old["layer"].tensors[:4])
+    # An extension must never reread or requantize the old exact prefix.
+    cache[0].fill_(float("nan"))
+    new_desc = HistoryDescriptor("new", "new", page, HistoryKey("test", page, 32, b"b"))
+    job = SaveJob("second", new_desc, (1,), 100_000, base_history=old_desc)
+    new = codec.extend(job, {"layer": cache}, old)
+    assert new is not None
+    old_layer, new_layer = old["layer"], new["layer"]
+    torch.testing.assert_close(
+        new_layer.records[:, :page], old_layer.records, rtol=0, atol=0
+    )
+    for h in range(4):
+        new_rows = slice(h * 32, h * 32 + page)
+        old_rows = slice(h * page, (h + 1) * page)
+        torch.testing.assert_close(
+            new_layer.k_codes[new_rows], old_layer.k_codes[old_rows]
+        )
+        torch.testing.assert_close(
+            new_layer.v_codes[new_rows], old_layer.v_codes[old_rows]
+        )
+        torch.testing.assert_close(
+            new_layer.k_scales[new_rows], old_layer.k_scales[old_rows]
+        )
+    for previous, unchanged in zip(before, old_layer.tensors[:4]):
+        torch.testing.assert_close(previous, unchanged, rtol=0, atol=0)
+    cache[0].zero_()
+    full = codec.encode(SaveJob("full", new_desc, (0, 1), 100_000), {"layer": cache})
+    assert full is not None
+    # New tokens use their absolute rotary positions, not positions zero onward.
+    for h in range(4):
+        rows = slice(h * 32 + page, (h + 1) * 32)
+        torch.testing.assert_close(new_layer.k_codes[rows], full["layer"].k_codes[rows])
+        torch.testing.assert_close(new_layer.v_codes[rows], full["layer"].v_codes[rows])

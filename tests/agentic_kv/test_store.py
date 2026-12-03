@@ -65,6 +65,36 @@ def test_reservations_charge_publication_overlap_and_preserve_old_entry():
     assert store.acquire("A", "old") is not None
 
 
+def test_replacement_retires_lookup_but_charges_readers_until_worker_disposal():
+    store = HistoryStore(200, 1, replacement_slots=1)
+    old = publish_keyed(store, "old")
+    lease = store.acquire("reader", "old")
+    assert not store.reserve("unrelated", 100)
+    assert store.reserve("new", 100, replaces="old")
+    assert not store.reserve("third", 1, replaces="old")
+    new = replace(old, entry_id="new", bank_version="new")
+    store.publish("new", new)
+    assert store.resident_bytes == 200
+    assert store.acquire("late", "old") is None
+    assert store.acquire("new-reader", "new").history is new
+    assert store.disposable() == ()
+    store.release(lease)
+    assert store.disposable() == (old,)
+    assert not store.reserve("next", 1, replaces="new")
+    store.confirm_disposed(old)
+    assert store.resident_bytes == 100
+    assert store.reserve("next", 100, replaces="new")
+
+
+def test_failed_replacement_keeps_old_history_and_releases_only_candidate_budget():
+    store = HistoryStore(200, 1, replacement_slots=1)
+    old = publish_keyed(store, "old")
+    assert store.reserve("new", 100, replaces="old")
+    store.abort("new")
+    assert store.acquire("reader", "old").history is old
+    assert store.resident_bytes == 100 and store.reserved_bytes == 0
+
+
 def test_entry_limit_and_generation_are_immutable():
     store = HistoryStore(1000, 1)
     assert store.reserve("save", 100)

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import torch
 
 from vllm.agentic_kv.attention.forge import DecodeWorkspace, paged_decode
+from vllm.agentic_kv.attention.prefill import TiledBinding
 from vllm.agentic_kv.statistics.buffers import StatisticsBuffers
 from vllm.agentic_kv.statistics.forge import ForgeReductionKernel
 from vllm.config.cache import CacheDType
@@ -218,7 +219,7 @@ class _ForgeAttentionImpl(AttentionImpl):
 
     supports_dense_mha_prefill: ClassVar[bool] = False
 
-    binding: DecodeBinding | None = None
+    binding: DecodeBinding | TiledBinding | None = None
 
     def forward(
         self,
@@ -281,24 +282,37 @@ class _ForgeAttentionImpl(AttentionImpl):
             or output_block_scale is not None
         ):
             raise NotImplementedError("unsupported Forge attention configuration")
-        batch = binding.workspace.plan.batch
+        batch = (
+            binding.batch
+            if isinstance(binding, TiledBinding)
+            else binding.workspace.plan.batch
+        )
         if attn_metadata.num_forge_tokens != batch:
             raise ValueError("native batch does not match the bound decode plan")
         # Views only; native do_kv_cache_update already wrote the current tokens.
         key_cache, value_cache = kv_cache.transpose(1, 2).split(256, dim=-1)
-        paged_decode(
-            binding.kernel,
-            binding.workspace,
-            query[:batch].view(batch, 4, 6, 256),
-            output[:batch].view(batch, 4, 6, 256),
-            key_cache,
-            value_cache,
-            attn_metadata.block_table,
-            binding.routes,
-            statistics=binding.statistics,
-            reduction=binding.reduction,
-            layer=binding.layer_index,
-        )
+        if isinstance(binding, TiledBinding):
+            binding.forward(
+                query[:batch],
+                output[:batch],
+                key_cache,
+                value_cache,
+                attn_metadata.block_table,
+            )
+        else:
+            paged_decode(
+                binding.kernel,
+                binding.workspace,
+                query[:batch].view(batch, 4, 6, 256),
+                output[:batch].view(batch, 4, 6, 256),
+                key_cache,
+                value_cache,
+                attn_metadata.block_table,
+                binding.routes,
+                statistics=binding.statistics,
+                reduction=binding.reduction,
+                layer=binding.layer_index,
+            )
         if attn_metadata.dense_prefill is not None:
             dense_tokens = slice(batch, attn_metadata.num_actual_tokens)
             super().forward(  # type: ignore[safe-super]

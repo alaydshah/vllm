@@ -24,8 +24,8 @@ class _Reader:
 class ResidentDecode:
     """Bounded resident catalog read by one native worker/model stream.
 
-    Entries remain resident for the worker lifetime in this milestone. The
-    scheduler can publish an entry only after the worker reports registration.
+    The scheduler publishes after registration and retires only after read
+    completion. Disposal acknowledges the return of resident byte credit.
     """
 
     def __init__(
@@ -101,6 +101,25 @@ class ResidentDecode:
         if entry is None or entry[0] != descriptor:
             raise ValueError("advertised history is not resident on this worker")
         return entry[1]
+
+    def resolve(self, descriptor: HistoryDescriptor) -> Mapping[str, ForgeHistoryLayer]:
+        """Resolve a save's leased source while the connector retains its reader."""
+        return self._resolve(descriptor)
+
+    def retire(self, descriptor: HistoryDescriptor) -> None:
+        """Dispose only generations whose model-stream readers have drained."""
+        if any(r.descriptor == descriptor for r in self._readers.values()):
+            raise ValueError("cannot retire a history with active GPU readers")
+        if descriptor.entry_id not in self._catalog:
+            return
+        layers = self._resolve(descriptor)
+        storages = {
+            t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+            for layer in layers.values()
+            for t in layer.tensors
+        }
+        del self._catalog[descriptor.entry_id]
+        self.resident_bytes -= sum(storages.values())
 
     def track_admissions(self, admissions: Mapping[str, HistoryDescriptor]) -> None:
         for req_id, descriptor in admissions.items():

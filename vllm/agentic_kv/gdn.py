@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Retain native GDN checkpoints while their paired attention saves are pending."""
+"""Native block references paired with immutable saved-history generations."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from vllm.agentic_kv.history import HistoryKey
 from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 
 if TYPE_CHECKING:
@@ -17,8 +18,14 @@ if TYPE_CHECKING:
 class GDNCheckpoint:
     tokens: int
     blocks: dict[int, "KVCacheBlock"]
+    approximate: bool = False
 
     def matches(self, prefix_hash: bytes) -> bool:
+        if self.approximate:
+            return all(
+                block.ref_cnt > 0 and block.block_hash is None
+                for block in self.blocks.values()
+            )
         return all(
             block.block_hash_num_tokens == self.tokens
             and block.block_hash
@@ -37,18 +44,37 @@ class ResidentGDN:
         capacity: int,
         alignment: int,
         max_tokens: int,
+        *,
+        published_capacity: int | None = None,
+        native_headroom: int = 0,
     ) -> None:
-        if capacity * len(groups) >= pool.num_gpu_blocks - 1:
-            raise ValueError("GDN checkpoint capacity exhausts the native KV pool")
+        published_capacity = (
+            capacity if published_capacity is None else published_capacity
+        )
+        self.max_pinned_blocks = (capacity + published_capacity) * len(groups)
+        if self.max_pinned_blocks + native_headroom > pool.num_gpu_blocks - 1:
+            raise ValueError(
+                "GDN retention and replacement overlap leave insufficient native "
+                f"headroom: {self.max_pinned_blocks} pinned + {native_headroom} "
+                f"serving blocks > {pool.num_gpu_blocks - 1} usable"
+            )
         self.pool = pool
         self.group_ids = list(groups)
         self.groups = frozenset(groups)
         self.capacity = capacity
+        self.published_capacity = published_capacity
         self.alignment = alignment
         self.max_tokens = max_tokens
         self.captured: dict[str, GDNCheckpoint] = {}
+        self.published: dict[str, tuple[HistoryKey, GDNCheckpoint]] = {}
 
-    def capture(self, request_id: str, offers: list[tuple[int, int, int]]) -> None:
+    def capture(
+        self,
+        request_id: str,
+        offers: list[tuple[int, int, int]],
+        *,
+        approximate: bool = False,
+    ) -> None:
         previous = self.captured.get(request_id)
         if previous is None and len(self.captured) >= self.capacity:
             return
@@ -64,7 +90,11 @@ class ResidentGDN:
                 if (
                     not block.is_null
                     and block.ref_cnt > 0
-                    and block.block_hash_num_tokens == tokens
+                    and (
+                        block.block_hash is None
+                        if approximate
+                        else block.block_hash_num_tokens == tokens
+                    )
                 ):
                     candidates.setdefault(tokens, {})[group] = block
         for tokens in sorted(candidates, reverse=True):
@@ -72,14 +102,51 @@ class ResidentGDN:
             if blocks.keys() == self.groups:
                 self.pool.touch(list(blocks.values()))
                 self.discard(request_id)
-                self.captured[request_id] = GDNCheckpoint(tokens, blocks)
+                self.captured[request_id] = GDNCheckpoint(tokens, blocks, approximate)
                 return
+
+    def validate_publication(
+        self, request_id: str, entry_id: str, key: HistoryKey
+    ) -> None:
+        checkpoint = self.captured[request_id]
+        if (
+            entry_id in self.published
+            or len(self.published) >= self.published_capacity
+            or checkpoint.tokens != key.prefix_tokens
+            or not checkpoint.matches(key.prefix_hash)
+        ):
+            raise ValueError("GDN checkpoint does not match saved history")
+
+    def publish(self, request_id: str, entry_id: str, key: HistoryKey) -> None:
+        self.validate_publication(request_id, entry_id, key)
+        self.published[entry_id] = (key, self.captured.pop(request_id))
+
+    def discard_history(self, entry_id: str) -> None:
+        if (entry := self.published.pop(entry_id, None)) is not None:
+            self.pool.free_blocks(entry[1].blocks.values())
 
     def discard(self, request_id: str) -> None:
         if (checkpoint := self.captured.pop(request_id, None)) is not None:
             self.pool.free_blocks(checkpoint.blocks.values())
 
-    def lookup(self, tokens: int, prefix_hash: bytes) -> GDNCheckpoint | None:
+    def lookup(
+        self, tokens: int, prefix_hash: bytes, *, entry_id: str | None = None
+    ) -> GDNCheckpoint | None:
+        if entry_id is not None:
+            entry = self.published.get(entry_id)
+            if entry is None:
+                return None
+            key, checkpoint = entry
+            return (
+                checkpoint
+                if key.prefix_tokens == tokens
+                and key.prefix_hash == prefix_hash
+                and checkpoint.matches(prefix_hash)
+                else None
+            )
+        for key, checkpoint in reversed(self.published.values()):
+            if key.prefix_tokens == tokens and key.prefix_hash == prefix_hash:
+                return checkpoint if checkpoint.matches(prefix_hash) else None
         blocks = self.pool.get_cached_block(BlockHash(prefix_hash), self.group_ids)
         if blocks is None:
             return None
@@ -89,3 +156,5 @@ class ResidentGDN:
     def close(self) -> None:
         for request_id in tuple(self.captured):
             self.discard(request_id)
+        for entry_id in tuple(self.published):
+            self.discard_history(entry_id)

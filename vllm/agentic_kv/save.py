@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 
@@ -28,6 +28,7 @@ class SaveJob:
     descriptor: HistoryDescriptor
     block_ids: tuple[int, ...]
     reserved_bytes: int
+    base_history: HistoryDescriptor | None = None
 
 
 class SaveCodec(Protocol):
@@ -37,6 +38,17 @@ class SaveCodec(Protocol):
 
     def encode(
         self, job: SaveJob, caches: Mapping[str, torch.Tensor]
+    ) -> Mapping[str, ForgeHistoryLayer] | None: ...
+
+
+class ExtendingSaveCodec(SaveCodec, Protocol):
+    """Optional extension of an immutable compressed prefix using new pages."""
+
+    def extend(
+        self,
+        job: SaveJob,
+        caches: Mapping[str, torch.Tensor],
+        base: Mapping[str, ForgeHistoryLayer],
     ) -> Mapping[str, ForgeHistoryLayer] | None: ...
 
 
@@ -78,14 +90,21 @@ class AsyncSave:
     def busy(self) -> bool:
         return self._pending is not None
 
+    @property
+    def pending_request_id(self) -> str | None:
+        return self._pending[0].request_id if self._pending is not None else None
+
     def submit(self, job: SaveJob) -> bool:
         prefix = job.descriptor.key.prefix_tokens
+        base = job.base_history.key.prefix_tokens if job.base_history else 0
         if (
             self.busy
             or prefix >= self.reader.planner.max_seq_len
             or prefix > len(self.reader.planner.rotary)
             or job.descriptor.block_size != self.block_size
-            or prefix != len(job.block_ids) * job.descriptor.block_size
+            or prefix - base != len(job.block_ids) * job.descriptor.block_size
+            or not 0 <= base < prefix
+            or (base and not callable(getattr(self.codec, "extend", None)))
             or any(not 0 <= block < self.num_blocks for block in job.block_ids)
             or not self.reader.can_register(job.reserved_bytes)
             or not 0 < self.codec.candidate_bytes(prefix) <= job.reserved_bytes
@@ -100,7 +119,12 @@ class AsyncSave:
         with torch.inference_mode(), torch.cuda.stream(self.stream):
             self.stream.wait_event(source_ready)
             try:
-                layers = self.codec.encode(job, self.caches)
+                if job.base_history is None:
+                    layers = self.codec.encode(job, self.caches)
+                else:
+                    layers = cast(ExtendingSaveCodec, self.codec).extend(
+                        job, self.caches, self.reader.resolve(job.base_history)
+                    )
             except Exception:
                 logger.exception("Agentic KV save failed for %s", job.request_id)
                 layers = None

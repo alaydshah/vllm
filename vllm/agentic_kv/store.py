@@ -16,41 +16,56 @@ from vllm.agentic_kv.history import HistoryKey, HistoryLease, SavedHistory
 
 
 class HistoryStore:
-    def __init__(self, capacity_bytes: int, max_entries: int) -> None:
+    def __init__(
+        self, capacity_bytes: int, max_entries: int, replacement_slots: int = 0
+    ) -> None:
         if capacity_bytes <= 0 or max_entries <= 0:
             raise ValueError("store limits must be positive")
         self.capacity_bytes = capacity_bytes
         self.max_entries = max_entries
+        self.storage_max_entries = max_entries + replacement_slots
         self.resident_bytes = 0
         self.reserved_bytes = 0
         self._reservations: dict[str, int] = {}
+        self._replacements: dict[str, str] = {}
         self._entries: dict[str, SavedHistory] = {}
         self._retired: dict[str, SavedHistory] = {}
         self._leases: dict[str, HistoryLease] = {}
         self._readers: dict[str, int] = {}
         self._index: dict[HistoryKey, str] = {}
 
-    def reserve(self, job_id: str, num_bytes: int) -> bool:
+    def reserve(
+        self, job_id: str, num_bytes: int, *, replaces: str | None = None
+    ) -> bool:
         """Reserve candidate capacity without changing native request admission."""
         if not job_id or num_bytes <= 0:
             raise ValueError("reservation requires an identity and positive bytes")
         if job_id in self._reservations:
-            if self._reservations[job_id] != num_bytes:
+            if (
+                self._reservations[job_id] != num_bytes
+                or self._replacements.get(job_id) != replaces
+            ):
                 raise ValueError("cannot change an existing reservation")
             return True
+        if replaces is not None and replaces not in self._entries:
+            return False
+        limit = self.storage_max_entries if replaces is not None else self.max_entries
         if (
             self.resident_bytes + self.reserved_bytes + num_bytes > self.capacity_bytes
             or len(self._entries) + len(self._retired) + len(self._reservations)
-            >= self.max_entries
+            >= limit
         ):
             return False
         self._reservations[job_id] = num_bytes
+        if replaces is not None:
+            self._replacements[job_id] = replaces
         self.reserved_bytes += num_bytes
         return True
 
     def abort(self, job_id: str) -> None:
         """Release a reservation after candidate storage is safely disposed of."""
         self.reserved_bytes -= self._reservations.pop(job_id, 0)
+        self._replacements.pop(job_id, None)
 
     def publish(self, job_id: str, history: SavedHistory) -> None:
         """Publish only ready storage; failure leaves the reservation intact."""
@@ -59,12 +74,15 @@ class HistoryStore:
         reserved = self._reservations.get(job_id)
         if reserved is None or history.resident_bytes > reserved:
             raise ValueError("history exceeds its reservation")
+        replaces = self._replacements.get(job_id)
         self._entries[history.entry_id] = history
         self._readers[history.entry_id] = 0
         self.resident_bytes += history.resident_bytes
         if history.key is not None:
             self._index[history.key] = history.entry_id
         self.abort(job_id)
+        if replaces is not None:
+            self.retire(replaces)
 
     def acquire_matching(
         self,
@@ -142,13 +160,21 @@ class HistoryStore:
         """Retire an unleased entry; its bytes remain charged until disposal."""
         if entry_id not in self._entries or self._readers[entry_id]:
             return None
+        return self.retire(entry_id)
+
+    def retire(self, entry_id: str) -> SavedHistory | None:
+        """Stop new lookups; existing readers keep the charged generation alive."""
+        if entry_id not in self._entries:
+            return None
         history = self._entries.pop(entry_id)
         if history.key is not None and self._index.get(history.key) == entry_id:
             # Conservatively miss rather than resurrect an older generation.
             del self._index[history.key]
-        del self._readers[entry_id]
         self._retired[entry_id] = history
         return history
+
+    def disposable(self) -> tuple[SavedHistory, ...]:
+        return tuple(h for k, h in self._retired.items() if not self._readers[k])
 
     def confirm_disposed(self, history: SavedHistory) -> None:
         """Return byte credit only after the caller safely releases GPU storage.
@@ -157,5 +183,8 @@ class HistoryStore:
         This acknowledgement is not itself a device free or synchronization.
         """
         if self._retired.get(history.entry_id) is history:
+            if self._readers[history.entry_id]:
+                raise ValueError("cannot dispose history with active readers")
             del self._retired[history.entry_id]
+            del self._readers[history.entry_id]
             self.resident_bytes -= history.resident_bytes

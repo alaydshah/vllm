@@ -143,11 +143,42 @@ class ResidualCodec:
     def encode(
         self, job: SaveJob, caches: Mapping[str, torch.Tensor]
     ) -> Mapping[str, ForgeHistoryLayer] | None:
+        return self._encode(job, caches, None)
+
+    def extend(
+        self,
+        job: SaveJob,
+        caches: Mapping[str, torch.Tensor],
+        base: Mapping[str, ForgeHistoryLayer],
+    ) -> Mapping[str, ForgeHistoryLayer] | None:
+        return self._encode(job, caches, base)
+
+    def _copy_prefix(self, old, records, key_codes, value_codes, scales):
+        """Copy this codec's compressed streams without decoding or gathering."""
+        prefix = old.records.shape[1]
+        bases = (0, prefix, 2 * prefix, 3 * prefix)
+        if (
+            old.k_bases != bases
+            or old.v_bases != bases
+            or old.k_codes.shape != (4 * prefix, 64)
+            or old.v_codes.shape != (4 * prefix, 68)
+            or old.k_scales.shape != (4 * prefix,)
+        ):
+            raise ValueError("base history is not in this codec's append format")
+        records[:, :prefix].copy_(old.records)
+        key_codes[:, :prefix].copy_(old.k_codes.view(4, prefix, 64))
+        value_codes[:, :prefix].copy_(old.v_codes.view(4, prefix, 68))
+        scales[:, :prefix].copy_(old.k_scales.view(4, prefix))
+
+    def _encode(self, job, caches, base):
         prefix = job.descriptor.key.prefix_tokens
+        old_prefix = job.base_history.key.prefix_tokens if job.base_history else 0
         if (
             caches.keys() != set(self.layers)
             or job.descriptor.block_size != self.block_size
             or prefix > len(self.inverse_cos)
+            or bool(old_prefix) != (base is not None)
+            or prefix - old_prefix != len(job.block_ids) * self.block_size
         ):
             raise ValueError("native pages do not match the Forge residual encoder")
         result = {}
@@ -166,8 +197,19 @@ class ResidualCodec:
                 (4, prefix, 68), dtype=torch.uint8, device=native.device
             )
             scales = torch.empty((4, prefix), dtype=torch.float32, device=native.device)
+            if base is not None:
+                old = base[name]
+                banks = (
+                    self.bank.layers[name] if self.bank else (self.anchor, self.anchor)
+                )
+                if old.records.shape[1] != old_prefix or any(
+                    previous.data_ptr() != current.data_ptr()
+                    for previous, current in zip((old.bank_k, old.bank_v), banks)
+                ):
+                    raise ValueError("cannot append across different anchor banks")
+                self._copy_prefix(old, records, key_codes, value_codes, scales)
             for logical, physical in enumerate(job.block_ids):
-                start = logical * self.block_size
+                start = old_prefix + logical * self.block_size
                 positions = slice(start, start + self.block_size)
                 key, value = native[physical].split(256, dim=-1)
                 key = self._unrotate_key(key, positions)

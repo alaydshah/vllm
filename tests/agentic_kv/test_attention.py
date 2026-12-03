@@ -233,3 +233,12 @@ def test_custom_backend_registration_and_unbound_reader_fail_closed(monkeypatch)
             ForgeMetadata(1, None, None, external_prefix_lengths=(16,)),
             None,
         )
+
+
+@pytest.mark.parametrize("queries,parts", [(1, 1), (17, 8), (832, 128)])
+def test_tiled_prefill_budget_matches_all_scratch_tensors(queries, parts):
+    from vllm.agentic_kv.attention.prefill import PrefillScratch
+    from vllm.agentic_kv.memory import prefill_gpu_bytes
+
+    scratch = PrefillScratch.allocate(queries, parts, torch.device("cpu"))
+    assert scratch.tensor_bytes == prefill_gpu_bytes(queries, parts)

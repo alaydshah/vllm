@@ -335,8 +335,11 @@ class ExternalPrefixGDNManager(MambaManager):
             or num_tokens <= 0
             or num_tokens % self.block_size
             or block.is_null
-            or block.block_hash is None
-            or block.block_hash_num_tokens != num_tokens
+            or (block.block_hash is None and block.ref_cnt <= 0)
+            or (
+                block.block_hash is not None
+                and block.block_hash_num_tokens != num_tokens
+            )
             or self.req_to_blocks.get(request_id)
             or request_id in self.num_cached_block
             or (previous is not None and previous[0] != num_tokens)
@@ -437,6 +440,18 @@ class ExternalPrefixGDNManager(MambaManager):
                 retention_interval,
                 replay_boundaries=replay_boundaries,
             )
+        elif num_tokens % self.block_size == 0:
+            prefix, _ = self.external_checkpoints[request.request_id]
+            blocks = self.req_to_blocks[request.request_id]
+            index = num_tokens // self.block_size - 1
+            if num_tokens > prefix and 0 <= index < len(blocks):
+                block = blocks[index]
+                if not block.is_null and block.block_hash is None:
+                    # Export a private boundary through the existing handoff.
+                    # Never hash approximate state into the exact prefix cache.
+                    self._pending_boundary_state_offloads.append(
+                        (request.request_id, self.kv_cache_group_id, block, num_tokens)
+                    )
         # A resumed state depends on reconstructed attention history and cannot
         # be advertised as an exact native prefix hit.
 

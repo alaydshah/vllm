@@ -126,6 +126,8 @@ def install_worker(
         scheduler.max_num_seqs * extra.get("resident_prefill_max_queries", 1),
         scheduler.max_num_batched_tokens,
     )
+    from vllm.agentic_kv.attention.prefill import load_tiled_prefill
+
     planner = ForgeBatchPlanner(
         load_paged_forge(),
         layer_names,
@@ -134,13 +136,16 @@ def install_worker(
         max_batch=max_queries,
         max_seq_len=max_seq_len,
         copy_slots=config.max_concurrent_batches,
+        tiled_kernel=load_tiled_prefill() if memory.prefill_queries else None,
+        max_decode_batch=memory.capacity.queries,
+        prefill_parts=memory.prefill_parts,
     )
     connector.install_resident_decode(
         ResidentDecode(
             connector.namespace,
             planner,
             capacity_bytes=connector.history_store.capacity_bytes,
-            max_entries=connector.history_store.max_entries,
+            max_entries=connector.history_store.storage_max_entries,
         )
     )
     bank = (

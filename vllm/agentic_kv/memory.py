@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 FORGE_HEADS = 4
 FORGE_TILE = 72
 CODEC_WORKSPACE_BYTES = 256 << 20
+PREFILL_PARTIAL_BYTES = 120 << 20
 
 
 def scratch_shapes(batch: int, jobs: int, score_stride: int):
@@ -21,6 +22,17 @@ def scratch_shapes(batch: int, jobs: int, score_stride: int):
         (jobs, 6, 2),
         (batch * 24, 18),
         (batch * 4, score_stride, 8),
+    )
+
+
+def prefill_partial_rows(queries: int, parts: int) -> int:
+    return min(queries * parts, PREFILL_PARTIAL_BYTES // (24 * (256 + 2) * 4))
+
+
+def prefill_gpu_bytes(queries: int, parts: int) -> int:
+    return (
+        queries * 24 * 256 * 4
+        + prefill_partial_rows(queries, parts) * 24 * (256 + 2) * 4
     )
 
 
@@ -60,10 +72,17 @@ class BankMemoryPlan:
     tables_bytes: int
     history_bytes: int
     anchors: int
+    prefill_queries: int = 0
+    prefill_parts: int = 128
 
     @property
     def workspace_bytes(self) -> int:
-        return self.capacity.gpu_bytes + self.tables_bytes + CODEC_WORKSPACE_BYTES
+        return (
+            self.capacity.gpu_bytes
+            + self.tables_bytes
+            + CODEC_WORKSPACE_BYTES
+            + prefill_gpu_bytes(self.prefill_queries, self.prefill_parts)
+        )
 
     def validate_layout(self, layers: int, page: int) -> None:
         if (
@@ -100,11 +119,15 @@ def bank_memory_plan(config: "VllmConfig") -> BankMemoryPlan | None:
         and reserved >= config.cache_config.kv_cache_memory_bytes
     ):
         raise ValueError("bank_memory_bytes must leave a positive native KV budget")
+    max_queries = min(
+        scheduler.max_num_seqs * queries, scheduler.max_num_batched_tokens
+    )
+    tiled = extra.get("resident_tiled_prefill", True)
+    parts = extra.get("resident_prefill_parts", 128)
+    if type(tiled) is not bool or type(parts) is not int or not 1 <= parts <= 128:
+        raise ValueError("invalid tiled prefill configuration")
     capacity = ForgeCapacity(
-        min(
-            scheduler.max_num_seqs * queries,
-            scheduler.max_num_batched_tokens,
-        ),
+        min(scheduler.max_num_seqs, max_queries) if tiled else max_queries,
         model.max_model_len,
         model.get_num_layers_by_block_type(config.parallel_config, "attention"),
     )
@@ -112,11 +135,20 @@ def bank_memory_plan(config: "VllmConfig") -> BankMemoryPlan | None:
         raise ValueError("invalid bank attention capacity")
     # Rotary/inverse tables, decode lookup and the independently allocated bank.
     tables = model.max_model_len * 1024 + (1 << 20) + capacity.layers * 8192 * anchors
-    available = reserved - capacity.gpu_bytes - tables - CODEC_WORKSPACE_BYTES
+    prefill_queries = max_queries if tiled else 0
+    available = (
+        reserved
+        - capacity.gpu_bytes
+        - tables
+        - CODEC_WORKSPACE_BYTES
+        - prefill_gpu_bytes(prefill_queries, parts)
+    )
     history = extra.get("history_capacity_bytes", available)
     if type(history) is not int or not 0 < history <= available:
         raise ValueError(
             f"bank_memory_bytes={reserved} leaves {available} history bytes after "
             "attention workspace, tables and encoder reserve"
         )
-    return BankMemoryPlan(reserved, capacity, tables, history, anchors)
+    return BankMemoryPlan(
+        reserved, capacity, tables, history, anchors, prefill_queries, parts
+    )

@@ -16,6 +16,11 @@ from vllm.agentic_kv.attention.forge import (
     DecodeWorkspace,
     PagedDecodePlan,
 )
+from vllm.agentic_kv.attention.prefill import (
+    PrefillScratch,
+    TiledBinding,
+    TiledPrefillPlan,
+)
 from vllm.agentic_kv.memory import ForgeCapacity
 
 _HEADS = 4
@@ -95,6 +100,9 @@ class ForgeBatchPlanner:
         max_batch: int,
         max_seq_len: int,
         copy_slots: int,
+        tiled_kernel: Any = None,
+        max_decode_batch: int | None = None,
+        prefill_parts: int = 128,
     ) -> None:
         if (
             not layer_names
@@ -123,10 +131,20 @@ class ForgeBatchPlanner:
         self.lookup = lookup
         self.max_batch = max_batch
         self.max_seq_len = max_seq_len
+        self.tiled_kernel = tiled_kernel
+        self.decode_batch = max_decode_batch or max_batch
+        self.prefill_parts = prefill_parts
+        if not 0 < self.decode_batch <= max_batch:
+            raise ValueError("invalid Forge decode capacity")
+        self._prefill_scratch = (
+            PrefillScratch.allocate(max_batch, prefill_parts, self.device)
+            if tiled_kernel is not None
+            else None
+        )
         self.copy_slots = copy_slots
         self.stream = torch.cuda.current_stream(self.device)
         splits = (max_seq_len + _TILE - 1) // _TILE
-        capacity = ForgeCapacity(max_batch, max_seq_len, len(self.layers))
+        capacity = ForgeCapacity(self.decode_batch, max_seq_len, len(self.layers))
         max_jobs = capacity.jobs
         words = capacity.metadata_words
         self._gpu = torch.empty(words, dtype=torch.int64, device=self.device)
@@ -137,9 +155,11 @@ class ForgeBatchPlanner:
         self._events = [torch.cuda.Event() for _ in self._copies]
         self._available = list(range(copy_slots))
         self._pending: list[int] = []
-        self._scratch = DecodeScratch.allocate(max_batch, max_jobs, 1, self.device)
+        self._scratch = DecodeScratch.allocate(
+            self.decode_batch, max_jobs, 1, self.device
+        )
         self._routes = torch.full(
-            (max_batch, 2), -1, dtype=torch.int64, device=self.device
+            (self.decode_batch, 2), -1, dtype=torch.int64, device=self.device
         )
         self._split_ids = np.arange(splits, dtype=np.int32)
 
@@ -161,7 +181,7 @@ class ForgeBatchPlanner:
         histories: Sequence[Mapping[str, ForgeHistoryLayer] | None],
         *,
         query_lengths: tuple[int, ...] | None = None,
-    ) -> dict[str, DecodeBinding]:
+    ) -> dict[str, DecodeBinding | TiledBinding]:
         if query_lengths is not None:
             if (
                 len(query_lengths) != len(lengths)
@@ -170,6 +190,8 @@ class ForgeBatchPlanner:
                 or sum(query_lengths) > self.max_batch
             ):
                 raise ValueError("resident prefill exceeds Forge query capacity")
+            if self.tiled_kernel is not None and max(query_lengths) > 1:
+                return self._build_tiled(lengths, histories, query_lengths)
             # Each query ends at its own absolute position, even though native
             # KV update has already stored the entire chunk in the same pages.
             lengths = [
@@ -184,7 +206,7 @@ class ForgeBatchPlanner:
             ]
         batch = len(lengths)
         if (
-            not 0 < batch <= self.max_batch
+            not 0 < batch <= self.decode_batch
             or len(histories) != batch
             or not any(history is not None for history in histories)
             or any(not 0 < n <= self.max_seq_len for n in lengths)
@@ -204,7 +226,7 @@ class ForgeBatchPlanner:
         words = rows * 18 + job_count * 8
         index = self._acquire_staging()
         host = self._copies[index][: words * len(self.layers)]
-        result = {}
+        result: dict[str, DecodeBinding | TiledBinding] = {}
         for i, name in enumerate(self.layers):
             first = i * words
             cpu = host[first : first + words]
@@ -235,6 +257,92 @@ class ForgeBatchPlanner:
             result[name] = DecodeBinding(self.kernel, workspace, self._routes[:batch])
         # The model stream orders writes to the device metadata after prior reads.
         # Keep the host slot until the copy event, including on asynchronous errors.
+        self._available.pop()
+        self._gpu[: len(host)].copy_(host, non_blocking=True)
+        self._events[index].record(self.stream)
+        self._pending.append(index)
+        return result
+
+    def _build_tiled(self, lengths, histories, query_lengths):
+        assert self._prefill_scratch is not None
+        batch = len(lengths)
+        if (
+            not 0 < batch <= self.decode_batch
+            or not any(h is not None for h in histories)
+            or torch.cuda.current_stream(self.device) != self.stream
+        ):
+            raise ValueError("invalid tiled Forge batch")
+        prefixes = [
+            next(iter(h.values())).records.shape[1] if h else 0 for h in histories
+        ]
+        if any(
+            not 0 < n <= self.max_seq_len or n - count < prefix
+            for n, count, prefix in zip(lengths, query_lengths, prefixes)
+        ):
+            raise ValueError("invalid tiled Forge visible prefix")
+        partitions = tuple(
+            tuple(
+                self.tiled_kernel.select_parts(
+                    end - count,
+                    count,
+                    self.prefill_parts,
+                    len(self._prefill_scratch.partial),
+                )
+            )
+            for end, count in zip(lengths, query_lengths)
+        )
+        rows = batch * _HEADS
+        words = rows * 18
+        index = self._acquire_staging()
+        host = self._copies[index][: words * len(self.layers)]
+        result: dict[str, DecodeBinding | TiledBinding] = {}
+        dummy = next(h for h in histories if h is not None)
+        for i, name in enumerate(self.layers):
+            cpu = host[i * words : (i + 1) * words]
+            gpu = self._gpu[i * words : (i + 1) * words]
+            meta = cpu[: rows * 10].numpy().reshape(rows, 10)
+            ptrs = cpu[rows * 10 :].numpy().reshape(rows, 8)
+            meta.fill(0)
+            ptrs.fill(0)
+            for request, (history, prefix, end) in enumerate(
+                zip(histories, prefixes, lengths)
+            ):
+                layer = (history if history is not None else dummy)[name]
+                bases = [tensor.data_ptr() for tensor in layer.tensors]
+                for head in range(_HEADS):
+                    row = request * _HEADS + head
+                    ptrs[row, :6] = bases
+                    meta[row] = (
+                        head * prefix,
+                        prefix,
+                        end - prefix,
+                        head * layer.bank_k.shape[1] * 256,
+                        layer.k_bases[head] * 64,
+                        layer.v_bases[head] * 68,
+                        0,
+                        0,
+                        0,
+                        layer.k_bases[head],
+                    )
+            payloads = tuple(t for h in histories if h for t in h[name].tensors)
+            plan = TiledPrefillPlan(
+                gpu[: rows * 10].view(rows, 10),
+                gpu[rows * 10 :].view(rows, 8),
+                self.rotary,
+                self.lookup,
+                payloads,
+                batch,
+                max(lengths),
+            )
+            result[name] = TiledBinding(
+                self.tiled_kernel,
+                plan,
+                self._prefill_scratch,
+                query_lengths,
+                tuple(lengths),
+                self.prefill_parts,
+                partitions,
+            )
         self._available.pop()
         self._gpu[: len(host)].copy_(host, non_blocking=True)
         self._events[index].record(self.stream)
