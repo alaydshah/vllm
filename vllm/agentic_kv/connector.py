@@ -532,7 +532,13 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             ),
         )
         replacement = base
-        if self._retain_gdn and replacement is None:
+        research = (
+            self._kv_transfer_config.kv_connector_extra_config.get(
+                "resident_save_codec"
+            )
+            == "research"
+        )
+        if (self._retain_gdn or research) and replacement is None:
             lease = self.history_store.acquire_matching(
                 request.request_id,
                 self.namespace,
@@ -543,6 +549,16 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             if lease is not None:
                 replacement = lease.history
                 self.history_store.release(lease)
+                if research:
+                    # Native-first returns have no compressed reader lease.
+                    # Keep the old packet rather than rerank its positions.
+                    logger.info(
+                        "RESEARCH_SAVE_SKIPPED request=%s reason=native_return_keeps_"
+                        "published_rows history=%s",
+                        request.request_id,
+                        replacement.entry_id,
+                    )
+                    return False
         if not self.history_store.reserve(
             entry_id,
             self._save_bytes,

@@ -238,6 +238,56 @@ def test_real_factory_keeps_worker_serving_gated(setup):
         KVConnectorFactory.create_connector(config, KVConnectorRole.WORKER, cache)
 
 
+@pytest.mark.parametrize("research", [False, True])
+@pytest.mark.parametrize("gdn", [False, True])
+def test_native_return_research_keeps_published_correction_choices(
+    setup, research, gdn
+):
+    """Dense returns must not silently replace immutable rows via full encoding."""
+    connector, manager, config, _ = setup(
+        48, forge=True, save_tokens=96, gdn=gdn, retain_gdn=gdn
+    )
+    if research:
+        config.kv_transfer_config.kv_connector_extra_config["resident_save_codec"] = (
+            "research"
+        )
+    req = request("native-return")
+    old = publish(connector, req)
+    for position in range(0, 80, 16):
+        req.num_computed_tokens = position
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, 16) is not None
+        if gdn:
+            connector._gdn.capture(
+                req.request_id, manager.take_boundary_state_offloads()[req.request_id]
+            )
+    req.num_computed_tokens = 80
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    blocks = manager.get_block_ids(req.request_id)
+    assert connector.request_finished_all_groups(req, blocks) == (not research, None)
+    if research:
+        assert connector._pending_save is None
+        assert connector.history_store.reserved_bytes == 0
+        assert not connector._admissions and not connector._awaiting_completion
+    else:
+        assert connector._pending_save.base_history is None
+        connector.update_connector_output(
+            KVConnectorOutput(finished_sending={req.request_id})
+        )
+    manager.free(req)
+    assert all(
+        manager.block_pool.blocks[block].ref_cnt == 0
+        for group in blocks
+        for block in group
+        if block != manager.block_pool.null_block.block_id
+    )
+    if gdn:
+        assert req.request_id not in connector._gdn.captured
+    # The temporary finish-time lookup must not leave a reader hold behind.
+    assert connector.history_store.evict(old.entry_id) is old
+    assert connector.history_store.disposable() == (old,)
+
+
 def test_pending_save_is_a_miss_without_waiting(setup):
     connector, _, _, _ = setup()
     assert connector.history_store.reserve("pending", 100)
