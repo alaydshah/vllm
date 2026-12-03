@@ -74,6 +74,7 @@ class BankMemoryPlan:
     anchors: int
     prefill_queries: int = 0
     prefill_parts: int = 128
+    observation_bytes: int = 0
 
     @property
     def workspace_bytes(self) -> int:
@@ -82,6 +83,7 @@ class BankMemoryPlan:
             + self.tables_bytes
             + CODEC_WORKSPACE_BYTES
             + prefill_gpu_bytes(self.prefill_queries, self.prefill_parts)
+            + self.observation_bytes
         )
 
     def validate_layout(self, layers: int, page: int) -> None:
@@ -136,12 +138,35 @@ def bank_memory_plan(config: "VllmConfig") -> BankMemoryPlan | None:
     # Rotary/inverse tables, decode lookup and the independently allocated bank.
     tables = model.max_model_len * 1024 + (1 << 20) + capacity.layers * 8192 * anchors
     prefill_queries = max_queries if tiled else 0
+    observation_bytes = 0
+    if extra.get("resident_save_codec") == "research":
+        if (
+            extra.get("research_statistics_producer", "captured_query_replay")
+            != "captured_query_replay"
+        ):
+            raise ValueError("unsupported research statistics producer")
+        slots = extra.get("research_observation_slots", scheduler.max_num_seqs + 2)
+        samples = extra.get("research_decode_samples", 512)
+        if (
+            type(slots) is not int
+            or slots < scheduler.max_num_seqs + 1
+            or type(samples) is not int
+            or samples <= 0
+        ):
+            raise ValueError("invalid bounded research observation capacity")
+        target = extra.get("research_target_ratio", 10)
+        if type(target) is not int or target <= 1:
+            raise ValueError("research_target_ratio must be an integer > 1")
+        observation_bytes = (
+            slots * capacity.layers * (32 + samples) * 24 * (256 * 2 + 4)
+        )
     available = (
         reserved
         - capacity.gpu_bytes
         - tables
         - CODEC_WORKSPACE_BYTES
         - prefill_gpu_bytes(prefill_queries, parts)
+        - observation_bytes
     )
     history = extra.get("history_capacity_bytes", available)
     if type(history) is not int or not 0 < history <= available:
@@ -150,5 +175,12 @@ def bank_memory_plan(config: "VllmConfig") -> BankMemoryPlan | None:
             "attention workspace, tables and encoder reserve"
         )
     return BankMemoryPlan(
-        reserved, capacity, tables, history, anchors, prefill_queries, parts
+        reserved,
+        capacity,
+        tables,
+        history,
+        anchors,
+        prefill_queries,
+        parts,
+        observation_bytes,
     )

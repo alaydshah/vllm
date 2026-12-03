@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
+    from vllm.agentic_kv.research.observations import QueryObservations
     from vllm.agentic_kv.save import SaveCodec
     from vllm.agentic_kv.worker import ResidentDecode
     from vllm.config import VllmConfig
@@ -135,6 +136,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
         self._resident_decode: ResidentDecode | None = None
+        self._research_observations: QueryObservations | None = None
         self._ready_histories: list[tuple[HistoryDescriptor, int]] = []
         self._disposed_histories: list[HistoryDescriptor] = []
         if not vllm_config.use_v2_model_runner or vllm_config.speculative_config:
@@ -553,6 +555,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             source,
             self._save_bytes,
             HistoryDescriptor.from_history(base) if base is not None else None,
+            tuple(block_ids),
+            computed,
         )
         self._send_save = True
         return True
@@ -735,6 +739,17 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._resident_decode.prepare(
                 request_ids, metadata.histories | metadata.continuing_histories
             )
+        if self._research_observations is not None:
+            from vllm.agentic_kv.research.observations import OBSERVATIONS
+            from vllm.forward_context import get_forward_context
+
+            context = get_forward_context()
+            layer = context.attn_metadata[self._research_observations.layers[0]]
+            geometry = getattr(layer, "observation_geometry", None)
+            if geometry is None:
+                raise ValueError("research codec requires observation metadata")
+            self._research_observations.prepare(request_ids, geometry)
+            context.additional_kwargs[OBSERVATIONS] = self._research_observations
 
     def finish_forward(self) -> None:
         if self._resident_decode is not None:
@@ -777,6 +792,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             if num_bytes is not None:
                 self._ready_histories.append((job.descriptor, num_bytes))
             finished.add(job.request_id)
+        if self._research_observations is not None:
+            self._research_observations.discard(finished_req_ids)
         return finished or None, None
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:

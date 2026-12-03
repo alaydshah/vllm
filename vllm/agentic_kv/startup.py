@@ -79,14 +79,16 @@ def install_worker(
     )
     device = caches[layer_names[0]].device
     codec_name = extra.get("resident_save_codec", "residual_only")
-    if codec_name == "append_only":
+    if codec_name in ("append_only", "research"):
         bank_capacity = extra.get("resident_bank_max_anchors", 8)
         if type(bank_capacity) is not int or not 1 <= bank_capacity <= MAX_ANCHORS:
             raise ValueError("resident_bank_max_anchors must be in [1, 65536]")
     elif codec_name == "residual_only":
         bank_capacity = 1
     else:
-        raise ValueError("resident_save_codec must be residual_only or append_only")
+        raise ValueError(
+            "resident_save_codec must be residual_only, append_only or research"
+        )
     if (
         residual_candidate_bytes(len(layer_names), page, bank_capacity)
         > extra["resident_save_candidate_bytes"]
@@ -150,10 +152,38 @@ def install_worker(
     )
     bank = (
         AppendOnlyBank(layer_names, bank_capacity, device)
-        if codec_name == "append_only"
+        if codec_name in ("append_only", "research")
         else None
     )
-    codec = ResidualCodec(layer_names, cos, sin, page, bank=bank)
+    codec: ResidualCodec
+    if codec_name == "research":
+        from vllm.agentic_kv.research.codec import ResearchCodec
+        from vllm.agentic_kv.research.observations import QueryObservations
+
+        observations = QueryObservations(
+            layer_names,
+            extra.get("research_observation_slots", scheduler.max_num_seqs + 2),
+            extra.get("research_decode_samples", 512),
+            device,
+        )
+        connector._research_observations = observations
+        logger.info(
+            "Research statistics active: captured_query_replay, "
+            "slots=%d decode_samples=%d; no originals archive",
+            observations.q.shape[0],
+            observations.decode_samples,
+        )
+        codec = ResearchCodec(
+            layer_names,
+            cos,
+            sin,
+            page,
+            bank=bank,
+            observations=observations,
+            target=extra.get("research_target_ratio", 10),
+        )
+    else:
+        codec = ResidualCodec(layer_names, cos, sin, page, bank=bank)
     connector.install_async_save(codec)
     logger.info(
         "Agentic KV startup installed Forge for %d layers "

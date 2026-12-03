@@ -58,6 +58,7 @@ class ForgeMetadata:
     external_prefix_lengths: tuple[int, ...] | None = None
     dense_prefill: _DenseMetadata | None = None
     forge_query_lengths: tuple[int, ...] | None = None
+    observation_geometry: Any = None
 
     @property
     def num_forge_tokens(self) -> int:
@@ -72,7 +73,18 @@ class ForgeMetadata:
         return len(self.forge_query_lengths)
 
 
+@dataclass
+class ObservedRocmMetadata(RocmAttentionMetadata):
+    observation_geometry: Any = None
+
+
+@dataclass
+class ObservedTritonMetadata(TritonAttentionMetadata):
+    observation_geometry: Any = None
+
+
 class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetadata]):
+    _research_observations: bool = False
     # Kernel replay is validated separately. Native capture/job binding is pending.
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
     _native_builder: ClassVar[
@@ -92,6 +104,12 @@ class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetada
         self._dense = self._native_builder(
             kv_cache_spec, layer_names, vllm_config, device
         )
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        self._research_observations = bool(
+            transfer
+            and transfer.kv_connector_extra_config.get("resident_save_codec")
+            == "research"
+        )
 
     def build(
         self,
@@ -110,7 +128,20 @@ class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetada
         ):
             raise ValueError("invalid native external prefix lengths")
         if prefix_lengths is None or not prefix_lengths.any():
-            return self._dense.build(common_prefix_len, common, fast_build)
+            result = self._dense.build(common_prefix_len, common, fast_build)
+            if self._research_observations and common.is_prefilling is not None:
+                from vllm.agentic_kv.research.observations import ObservationGeometry
+
+                cls = (
+                    ObservedRocmMetadata
+                    if isinstance(result, RocmAttentionMetadata)
+                    else ObservedTritonMetadata
+                )
+                result = cls(
+                    **vars(result),
+                    observation_geometry=ObservationGeometry.from_common(common),
+                )
+            return result
         if common.causal is not True:
             raise NotImplementedError(
                 "Forge external-prefix attention requires causal masking"
@@ -153,6 +184,11 @@ class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetada
                 dense_prefill = self._build_dense_suffix(
                     common, forge_requests, forge_tokens, fast_build
                 )
+        geometry = None
+        if self._research_observations:
+            from vllm.agentic_kv.research.observations import ObservationGeometry
+
+            geometry = ObservationGeometry.from_common(common)
         return ForgeMetadata(
             common.num_actual_tokens,
             block_table,
@@ -161,6 +197,7 @@ class ForgeMetadataBuilder(AttentionMetadataBuilder[ForgeMetadata | _DenseMetada
             tuple(prefix_lengths.tolist()),
             dense_prefill,
             forge_query_lengths,
+            geometry,
         )
 
     def _build_dense_suffix(
@@ -222,6 +259,38 @@ class _ForgeAttentionImpl(AttentionImpl):
     binding: DecodeBinding | TiledBinding | None = None
 
     def forward(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        result = self._forward_attention(
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_scale,
+            output_block_scale,
+        )
+        if getattr(attn_metadata, "observation_geometry", None) is not None:
+            from vllm.agentic_kv.research.observations import OBSERVATIONS
+            from vllm.forward_context import get_forward_context
+
+            collector = get_forward_context().additional_kwargs.get(OBSERVATIONS)
+            if collector is not None:
+                collector.capture(layer.layer_name, query, output)
+        return result
+
+    def _forward_attention(
         self,
         layer: torch.nn.Module,
         query: torch.Tensor,

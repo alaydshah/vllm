@@ -582,3 +582,128 @@ def test_native_request_slot_reuse_does_not_inherit_statistics():
     assert states.remove_request("A") is None
     torch.cuda.current_stream().synchronize()
     assert pool.reap() == 2
+
+
+@pytest.mark.parametrize("prefill", [False, True])
+def test_background_moments_match_causal_attention_reference(prefill):
+    """Actual sampled Q and observed output energies preserve all four moments."""
+    from vllm.agentic_kv.research.observations import attention_moments
+
+    torch.manual_seed(17)
+    q = torch.randn(5, 6, 256)
+    k = torch.randn(37, 256)
+    y = torch.rand(5, 6) * 20
+    positions = (10, 17, 25, 32, 36)
+    got = attention_moments(q, y, positions, k, prefill=prefill)
+    scores = torch.einsum("shd,td->sht", q, k) / 16
+    mask = torch.arange(len(k))[None, None, :] > torch.tensor(positions)[:, None, None]
+    p = scores.masked_fill(mask, -torch.inf).softmax(-1)
+    energy = q.square().sum(-1) / (65536 if prefill else 1)
+    expected = torch.stack(
+        (
+            p.mean((0, 1)),
+            p.square().mean((0, 1)),
+            (p.square() * energy[..., None]).mean((0, 1)),
+            (p.square() * energy[..., None] * y[..., None]).mean((0, 1)),
+        )
+    )
+    torch.testing.assert_close(got, expected, rtol=2e-5, atol=2e-7)
+
+
+def test_research_residual_ranking_uses_actual_moments():
+    """Identical errors with different importance must select different rows."""
+    from vllm.agentic_kv.research import gpu_codec
+    from vllm.agentic_kv.research.admission import projection
+    from vllm.agentic_kv.research.trigger_projection import project_trigger
+
+    n = 12
+    key = torch.ones(n, 256)
+    value = key.clone()
+    bank = torch.zeros(1, 256)
+
+    def run(important):
+        weight = torch.ones(n)
+        weight[important] = 100
+        moments = dict(mass=weight, w2=weight, qw2=weight, qoutw2=weight)
+        return project_trigger(
+            prior={},
+            old_end=0,
+            new_end=n,
+            bank_k=bank,
+            bank_v=bank,
+            bank_version="a",
+            prior_bank_version="a",
+            fetch_exact=lambda a, b: (key[a:b], value[a:b]),
+            projection=projection,
+            pack_residual=lambda r, p, b: gpu_codec.pack_gpu(
+                gpu_codec.quantize_gpu(r, p, b), b
+            ),
+            fetch_positions=lambda ids, p: (key if p == "key" else value)[ids],
+            moments=moments,
+            quota_k=1,
+            quota_v=1,
+        )
+
+    for important in (2, 9):
+        result = run(important)
+        assert result["selected_residual"]["k"]["positions"].tolist() == [important]
+        assert result["selected_residual"]["v"]["positions"].tolist() == [important]
+
+
+def test_query_capture_keeps_last_prefill_and_rejects_decode_overflow():
+    """Native completion owns bounded query slots; no silent sample truncation."""
+    if not torch.cuda.is_available():
+        pytest.skip("GPU query capture")
+    from vllm.agentic_kv.research.observations import (
+        ObservationGeometry,
+        QueryObservations,
+    )
+
+    device = torch.device("cuda")
+    capture = QueryObservations(("layer",), 2, 2, device)
+    for begin, end in [(0, 40), (40, 45)]:
+        capture.prepare(["A"], ObservationGeometry((0, end - begin), (end,), (True,)))
+        q = (
+            torch.arange(begin, end, device=device, dtype=torch.float32)[:, None, None]
+            .expand(-1, 24, 256)
+            .to(torch.bfloat16)
+        )
+        capture.capture("layer", q, q)
+    owner = capture.owners["A"]
+    assert sorted(owner.prefill.values()) == list(range(13, 45))
+    for ordinal in range(1, 10):
+        capture.prepare(["A"], ObservationGeometry((0, 1), (45 + ordinal,), (False,)))
+        q = torch.ones((1, 24, 256), device=device, dtype=torch.bfloat16)
+        capture.capture("layer", q, q)
+    assert owner.decode == [45, 53]
+    # Third sampled decode must decline publication rather than change policy.
+    for ordinal in range(10, 18):
+        capture.prepare(["A"], ObservationGeometry((0, 1), (45 + ordinal,), (False,)))
+        capture.capture("layer", q, q)
+    assert capture.detach("A") is None
+    torch.cuda.current_stream().synchronize()
+    capture.reap()
+    assert len(capture.free) == 2
+
+
+def test_capture_seal_excludes_native_discarded_tail_queries():
+    """A native in-flight step past stop cannot enter the save's probability replay."""
+    if not torch.cuda.is_available():
+        pytest.skip("GPU query capture")
+    from vllm.agentic_kv.research.observations import (
+        ObservationGeometry,
+        QueryObservations,
+    )
+
+    device = torch.device("cuda")
+    capture = QueryObservations(("layer",), 2, 2, device)
+    q = torch.ones((40, 24, 256), device=device, dtype=torch.bfloat16)
+    capture.prepare(["A"], ObservationGeometry((0, 40), (40,), (True,)))
+    capture.capture("layer", q, q)
+    capture.prepare(["A"], ObservationGeometry((0, 1), (41,), (False,)))
+    capture.capture("layer", q[:1], q[:1])
+    owner = capture.detach("A", source_tokens=40)
+    assert owner is not None
+    assert owner.decode == []
+    assert max(owner.prefill.values()) == 39
+    capture.release(owner)

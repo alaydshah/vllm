@@ -29,6 +29,8 @@ class SaveJob:
     block_ids: tuple[int, ...]
     reserved_bytes: int
     base_history: HistoryDescriptor | None = None
+    source_block_ids: tuple[int, ...] = ()
+    source_tokens: int = 0
 
 
 class SaveCodec(Protocol):
@@ -39,6 +41,19 @@ class SaveCodec(Protocol):
     def encode(
         self, job: SaveJob, caches: Mapping[str, torch.Tensor]
     ) -> Mapping[str, ForgeHistoryLayer] | None: ...
+
+
+class ObservedSaveCodec(SaveCodec, Protocol):
+    """Optional buffer lease owned from submission through save completion.
+
+    begin_save seals actual observations without a host GPU wait. Returning
+    False declines this save. finish_save runs on the worker control thread
+    after background completion, including unsuccessful encoding.
+    """
+
+    def begin_save(self, job: SaveJob) -> bool: ...
+
+    def finish_save(self, job: SaveJob) -> None: ...
 
 
 class ExtendingSaveCodec(SaveCodec, Protocol):
@@ -110,6 +125,9 @@ class AsyncSave:
             or not 0 < self.codec.candidate_bytes(prefix) <= job.reserved_bytes
         ):
             return False
+        begin = getattr(self.codec, "begin_save", None)
+        if begin is not None and not begin(job):
+            return False
         source_ready = torch.cuda.Event()
         source_ready.record(self.reader.planner.stream)
         self._pending = (job, self._executor.submit(self._encode, job, source_ready))
@@ -148,8 +166,16 @@ class AsyncSave:
                 )
             except ValueError:
                 logger.exception("Invalid Agentic KV candidate for %s", job.request_id)
+        finish = getattr(self.codec, "finish_save", None)
+        if finish is not None:
+            finish(job)
         self._pending = None
         return job, num_bytes
 
     def close(self) -> None:
         self._executor.shutdown(wait=True)
+        if self._pending is not None:
+            finish = getattr(self.codec, "finish_save", None)
+            if finish is not None:
+                finish(self._pending[0])
+            self._pending = None

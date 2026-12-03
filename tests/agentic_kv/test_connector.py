@@ -1654,3 +1654,176 @@ def test_extension_reuses_compressed_prefix_without_reading_old_native_pages(wit
         rows = slice(h * 32 + page, (h + 1) * 32)
         torch.testing.assert_close(new_layer.k_codes[rows], full["layer"].k_codes[rows])
         torch.testing.assert_close(new_layer.v_codes[rows], full["layer"].v_codes[rows])
+
+
+def test_research_save_consumes_observations_and_forge_reads_sparse_corrections():
+    """Research selection and packet adaptation must agree with decoded attention."""
+    device = _forge_device()
+    from vllm.agentic_kv.append_only_bank import AppendOnlyBank
+    from vllm.agentic_kv.attention.forge import paged_decode
+    from vllm.agentic_kv.research.codec import ResearchCodec
+    from vllm.agentic_kv.research.observations import (
+        ObservationGeometry,
+        QueryObservations,
+    )
+    from vllm.agentic_kv.residual_codec import build_decode_lookup
+    from vllm.agentic_kv.save import SaveJob
+
+    torch.manual_seed(33)
+    page, n = 64, 512
+    observations = QueryObservations(("layer",), 2, 4, device)
+    bank = AppendOnlyBank(("layer",), 4, device)
+    cos = torch.ones(n + page, 32, device=device)
+    codec = ResearchCodec(
+        ("layer",),
+        cos,
+        torch.zeros_like(cos),
+        page,
+        bank=bank,
+        observations=observations,
+    )
+    caches = {
+        "layer": torch.randn((8, 4, page, 512), device=device, dtype=torch.bfloat16)
+    }
+    observations.prepare(["A"], ObservationGeometry((0, n), (n,), (True,)))
+    observations.capture(
+        "layer",
+        torch.randn((n, 24, 256), device=device, dtype=torch.bfloat16),
+        torch.randn((n, 24, 256), device=device, dtype=torch.bfloat16),
+    )
+    desc = HistoryDescriptor(
+        "research", "append-only", page, HistoryKey("research", page, n, b"hash")
+    )
+    job = SaveJob(
+        "A", desc, tuple(range(8)), codec.candidate_bytes(n), None, tuple(range(8)), n
+    )
+    assert codec.begin_save(job)
+    history = codec.encode(job, caches)
+    assert history is not None
+    layer = history["layer"]
+    layer.validate(n, device)
+    assert 0 < (layer.records[:, :, 2] >= 0).sum() < n * 4
+    assert not hasattr(layer, "auxiliary")
+    assert codec.receipts[-1]["layers"][0]["prefill_samples"] == 32
+    planner = _forge_planner(device, 1, n + page)
+    planner.rotary[:, 0:64:4] = planner.rotary[:, 1:64:4] = 0.0625 * np.log2(np.e)
+    planner.rotary[:, 64:66] = 0.0625 * np.log2(np.e)
+    planner.lookup.copy_(build_decode_lookup(device))
+    binding = planner.build([n + 1], [history])["layer"]
+    q = torch.randn((1, 4, 6, 256), device=device, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    suffix = torch.zeros((1, page, 4, 256), device=device, dtype=torch.bfloat16)
+    paged_decode(
+        binding.kernel,
+        binding.workspace,
+        q,
+        out,
+        suffix,
+        suffix,
+        torch.zeros((1, 1), device=device, dtype=torch.int32),
+        binding.routes,
+    )
+    k = torch.stack([codec._decoded(layer, h, 0, n, "key") for h in range(4)])
+    v = torch.stack([codec._decoded(layer, h, 0, n, "value") for h in range(4)])
+    k = torch.cat((k, torch.zeros_like(k[:, :1])), 1)
+    v = torch.cat((v, torch.zeros_like(v[:, :1])), 1)
+    expected = ((q.float() @ k.transpose(1, 2) / 16).softmax(-1) @ v).to(out.dtype)
+    torch.testing.assert_close(out, expected, rtol=0.02, atol=0.02)
+    codec.finish_save(job)
+
+
+def test_research_append_keeps_old_records_without_original_sources():
+    """Only new rows are encoded; poisoned old native KV must never be read."""
+    device = _forge_device()
+    from vllm.agentic_kv.append_only_bank import AppendOnlyBank
+    from vllm.agentic_kv.research.codec import ResearchCodec
+    from vllm.agentic_kv.research.observations import (
+        ObservationGeometry,
+        QueryObservations,
+    )
+    from vllm.agentic_kv.save import SaveJob
+
+    torch.manual_seed(7)
+    page, n = 64, 512
+    observations = QueryObservations(("layer",), 2, 4, device)
+    bank = AppendOnlyBank(("layer",), 4, device)
+    cos = torch.ones(n + page, 32, device=device)
+    codec = ResearchCodec(
+        ("layer",),
+        cos,
+        torch.zeros_like(cos),
+        page,
+        bank=bank,
+        observations=observations,
+    )
+    caches = {
+        "layer": torch.randn((9, 4, page, 512), device=device, dtype=torch.bfloat16)
+    }
+    previous = None
+    old_descriptor = None
+    saved_bank_k = saved_bank_v = None
+    for turn, prefix in enumerate((n, n + page)):
+        req = f"turn-{turn}"
+        qcount = n if turn == 0 else page
+        observations.prepare(
+            [req], ObservationGeometry((0, qcount), (prefix,), (True,))
+        )
+        q = torch.randn((qcount, 24, 256), device=device, dtype=torch.bfloat16)
+        observations.capture("layer", q, q)
+        descriptor = HistoryDescriptor(
+            req, "append-only", page, HistoryKey("test", page, prefix, req.encode())
+        )
+        blocks = tuple(range(8)) if turn == 0 else (8,)
+        job = SaveJob(
+            req,
+            descriptor,
+            blocks,
+            codec.candidate_bytes(prefix),
+            old_descriptor,
+            blocks,
+            prefix,
+        )
+        assert codec.begin_save(job)
+        history = (
+            codec.encode(job, caches)
+            if previous is None
+            else codec.extend(job, caches, previous)
+        )
+        assert history is not None
+        layer = history["layer"]
+        layer.validate(prefix, device)
+        assert not hasattr(layer, "auxiliary")
+        if previous is not None:
+            old = previous["layer"]
+            assert torch.equal(layer.records[:, :n], old.records)
+            for head in range(4):
+                for data, offsets, prior, prior_offsets in (
+                    (layer.k_codes, layer.k_bases, old.k_codes, old.k_bases),
+                    (layer.v_codes, layer.v_bases, old.v_codes, old.v_bases),
+                    (layer.k_scales, layer.k_bases, old.k_scales, old.k_bases),
+                ):
+                    count = (
+                        prior_offsets[head + 1] if head < 3 else len(prior)
+                    ) - prior_offsets[head]
+                    assert torch.equal(
+                        data[offsets[head] : offsets[head] + count],
+                        prior[prior_offsets[head] : prior_offsets[head] + count],
+                    )
+            assert torch.equal(old.bank_k, saved_bank_k)
+            assert torch.equal(old.bank_v, saved_bank_v)
+        storages = {
+            t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+            for t in layer.tensors
+        }
+        assert sum(storages.values()) <= codec.candidate_bytes(prefix)
+        codec.finish_save(job)
+        previous = history
+        old_descriptor = descriptor
+        if turn == 0:
+            saved_bank_k = layer.bank_k.clone()
+            saved_bank_v = layer.bank_v.clone()
+            caches["layer"][:8].fill_(float("nan"))
+    assert codec.receipts[-1]["base_tokens"] == n
+    assert codec.receipts[-1]["encoded_tokens"] == page
+    assert codec.receipts[-1]["old_rows_reselected"] == 0
+    assert codec.receipts[-1]["originals_archive"] is False
