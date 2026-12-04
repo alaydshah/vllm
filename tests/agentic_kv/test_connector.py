@@ -81,6 +81,12 @@ def test_bank_budget_derives_history_after_workspace_and_rejects_overcommit():
         bank_memory_plan(
             _budget_config(history_capacity_bytes=4 << 30, resident_tiled_prefill=False)
         )
+    with pytest.raises(ValueError, match="encoder backend"):
+        bank_memory_plan(
+            _budget_config(
+                resident_save_codec="research", research_encoder_backend="unknown"
+            )
+        )
 
 
 @pytest.mark.parametrize("reservation", [None, True, -1, 21 << 30])
@@ -1750,8 +1756,9 @@ def test_extension_reuses_compressed_prefix_without_reading_old_native_pages(wit
 
 
 @pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("backend", ["reference", "batched", "fused"])
 def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
-    paged, monkeypatch
+    paged, backend, monkeypatch
 ):
     """Research selection and packet adaptation must agree with decoded attention."""
     device = _forge_device()
@@ -1778,6 +1785,7 @@ def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
         bank=bank,
         observations=observations,
         paged_history=paged,
+        encoder_backend=backend,
     )
     caches = {
         "layer": torch.randn((8, 4, page, 512), device=device, dtype=torch.bfloat16)
@@ -1817,6 +1825,7 @@ def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
         )
 
     with monkeypatch.context() as reference:
+        reference.setattr(codec, "encoder_backend", "reference")
         reference.setattr(admission, "projection", uncached_projection)
         reference.setattr(codec, "_exact_positions", uncached_exact)
         expected_layer = codec.encode(job, caches)["layer"]
@@ -1862,7 +1871,8 @@ def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
 
 
 @pytest.mark.parametrize("paged", [False, True])
-def test_research_append_keeps_old_records_without_original_sources(paged):
+@pytest.mark.parametrize("backend", ["reference", "batched", "fused"])
+def test_research_append_keeps_old_records_without_original_sources(paged, backend):
     """Only new rows are encoded; poisoned old native KV must never be read."""
     device = _forge_device()
     from vllm.agentic_kv.append_only_bank import AppendOnlyBank
@@ -1886,6 +1896,7 @@ def test_research_append_keeps_old_records_without_original_sources(paged):
         bank=bank,
         observations=observations,
         paged_history=paged,
+        encoder_backend=backend,
     )
     caches = {
         "layer": torch.randn((9, 4, page, 512), device=device, dtype=torch.bfloat16)

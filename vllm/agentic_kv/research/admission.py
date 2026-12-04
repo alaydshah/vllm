@@ -5,13 +5,14 @@
 import torch
 
 
-def projection(x, bank, *, norm=None):
+def projection(x, bank, *, norm=None, chunk_size=1024):
     """Project each row of ``x`` onto its best single bank anchor.
 
     Args:
         x: fp32 [N, D] rows (D = 256).
         bank: fp32 [A, D] decoded anchors.
         norm: Optional precomputed squared anchor norms, clamped to 1e-20.
+        chunk_size: Maximum GEMM rows, preserving the caller's reference tile.
 
     Returns:
         ``(rec, scores, parents, coeff)``: ``rec`` fp32 [N, D] = gamma *
@@ -25,8 +26,8 @@ def projection(x, bank, *, norm=None):
     scores = torch.empty(len(x), device=x.device)
     parents = torch.empty(len(x), device=x.device, dtype=torch.long)
     coeff = torch.empty(len(x), device=x.device, dtype=torch.float16)
-    for begin in range(0, len(x), 1024):
-        a = x[begin : begin + 1024]
+    for begin in range(0, len(x), chunk_size):
+        a = x[begin : begin + chunk_size]
         dots = a @ bank.T  # [chunk, A]
         s = dots.square() / norm[None]
         best, parent = s.max(-1)

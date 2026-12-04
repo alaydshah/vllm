@@ -11,6 +11,7 @@ and encodes only the new span.
 import json
 from collections import deque
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import torch
@@ -19,7 +20,7 @@ from vllm.agentic_kv.append_only_bank import AppendOnlyBank
 from vllm.agentic_kv.attention.pages import PagedHistoryLayer, split_new_pages
 from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
 from vllm.agentic_kv.cpu_codec_bank import CPUCodecBank
-from vllm.agentic_kv.research import admission, gpu_codec
+from vllm.agentic_kv.research import admission, encoder, gpu_codec
 from vllm.agentic_kv.research.allocation import apportion, worker_choose
 from vllm.agentic_kv.research.budget_policy import BudgetInfeasible, head_budget
 from vllm.agentic_kv.research.observations import attention_moments
@@ -35,7 +36,18 @@ class ResearchCodec(ResidualCodec):
 
     bank: AppendOnlyBank
 
-    def __init__(self, *args, observations, target=10, paged_history=False, **kwargs):
+    def __init__(
+        self,
+        *args,
+        observations,
+        target=10,
+        paged_history=False,
+        encoder_backend="reference",
+        **kwargs,
+    ):
+        if encoder_backend not in encoder.BACKENDS:
+            raise ValueError("unsupported research encoder backend")
+        self.encoder_backend = encoder_backend
         super().__init__(*args, **kwargs)
         self.observations = observations
         self.target = target
@@ -82,6 +94,18 @@ class ResearchCodec(ResidualCodec):
 
     def _exact_positions(self, job, native, head, positions, page_ids):
         """Read only the appended span. No old exact pages or CPU originals."""
+        if self.encoder_backend == "fused":
+            base = 0 if job.base_history is None else job.base_history.key.prefix_tokens
+            return encoder.gather(
+                native,
+                page_ids,
+                positions,
+                head,
+                base,
+                self.block_size,
+                self.inverse_cos,
+                self.inverse_sin,
+            )
         raw = native[
             page_ids[positions // self.block_size], head, positions % self.block_size
         ]
@@ -341,6 +365,9 @@ class ResearchCodec(ResidualCodec):
 
                 heads.append(
                     project_trigger(
+                        row_tile=256
+                        if self.encoder_backend == "reference"
+                        else encoder.ENCODER_TILE,
                         prior={},
                         old_end=0,
                         new_end=added,
@@ -351,7 +378,15 @@ class ResearchCodec(ResidualCodec):
                         bank_version="append-only",
                         prior_bank_version="append-only",
                         fetch_exact=fetch,
-                        projection=admission.projection,
+                        projection=(
+                            admission.projection
+                            if self.encoder_backend == "reference"
+                            else encoder.projection
+                            if self.encoder_backend == "fused"
+                            else partial(
+                                admission.projection, chunk_size=encoder.GEMM_TILE
+                            )
+                        ),
                         pack_residual=pack,
                         fetch_positions=positions,
                         moments=dict(
@@ -425,6 +460,10 @@ class ResearchCodec(ResidualCodec):
         elif first:
             self.bank.commit(self.bank.capacity)
         receipt = dict(
+            encoder_backend=self.encoder_backend,
+            encoder_tile=256
+            if self.encoder_backend == "reference"
+            else encoder.ENCODER_TILE,
             request_id=job.request_id,
             prefix_tokens=prefix,
             base_tokens=old_end,

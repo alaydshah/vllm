@@ -73,6 +73,7 @@ def project_trigger(
     prior_selected=None,
     bank_k_norm=None,
     bank_v_norm=None,
+    row_tile=256,
 ):
     """Extend one owner/head stream against a frozen bank and pick residuals.
 
@@ -93,6 +94,7 @@ def project_trigger(
         quota_k, quota_v: number of tokens that get a K / V residual.
         prior_selected: optional prior ``{'k': carrier, 'v': carrier}`` to reuse
             already packed residual bytes.
+        row_tile: Bounded projection/fetch rows (256 or 1024).
         bank_k_norm, bank_v_norm: Optional precomputed clamped anchor norms;
             the projection callback must accept ``norm=`` when supplied.
 
@@ -107,6 +109,8 @@ def project_trigger(
             invalid banks or moments, shape mismatches, parent ids outside the
             bank, or non-finite utilities.
     """
+    if row_tile not in (256, 1024):
+        raise ValueError("unsupported encoder row tile")
     if bank_version != prior_bank_version:
         raise ValueError("repair/version adoption required before frozen-bank append")
     if not 0 <= old_end <= new_end or min(quota_k, quota_v) < 0:
@@ -155,8 +159,8 @@ def project_trigger(
             row[:old_end].copy_(prior[name])
         stream[name] = row
     # Project only the newly appended rows, 256 at a time.
-    for begin in range(old_end, new_end, 256):
-        end = min(begin + 256, new_end)
+    for begin in range(old_end, new_end, row_tile):
+        end = min(begin + row_tile, new_end)
         key, value = fetch_exact(begin, end)
         if key.shape != (end - begin, 256) or value.shape != key.shape:
             raise ValueError("exact append span mismatch")

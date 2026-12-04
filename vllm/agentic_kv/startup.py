@@ -221,6 +221,7 @@ def install_worker(
             bank=bank,
             observations=observations,
             target=extra.get("research_target_ratio", 10),
+            encoder_backend=extra.get("research_encoder_backend", "reference"),
             paged_history=paged_history,
         )
     else:

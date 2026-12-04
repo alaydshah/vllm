@@ -140,6 +140,10 @@ def bank_memory_plan(config: "VllmConfig") -> BankMemoryPlan | None:
     prefill_queries = max_queries if tiled else 0
     observation_bytes = 0
     if extra.get("resident_save_codec") == "research":
+        from vllm.agentic_kv.research.encoder import BACKENDS
+
+        if extra.get("research_encoder_backend", "reference") not in BACKENDS:
+            raise ValueError("unsupported research encoder backend")
         if (
             extra.get("research_statistics_producer", "captured_query_replay")
             != "captured_query_replay"

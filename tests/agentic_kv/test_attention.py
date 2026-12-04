@@ -28,6 +28,64 @@ def test_precomputed_projection_norms_preserve_ties_and_half_scales(device):
         assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize("anchors", [7, 224, 1100])
+def test_fused_encoder_projection_preserves_reference_gemm_choices(anchors):
+    if not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    from vllm.agentic_kv.research import admission, encoder
+
+    torch.manual_seed(71)
+    # Strided V rows and duplicate/zero anchors cover ties and panel tails.
+    x = torch.randn((1137, 512), device="cuda")[:, 256:]
+    bank = torch.randn((anchors, 256), device="cuda")
+    bank[0].zero_()
+    bank[2].copy_(bank[1])
+    x[0].zero_()
+    norm = bank.square().sum(-1).clamp_min(1e-20)
+    expected = admission.projection(x, bank, norm=norm, chunk_size=256)
+    actual = encoder.projection(x, bank, norm=norm)
+    for a, b in zip(actual, expected):
+        assert torch.equal(a, b)
+    if anchors == 7:
+        # Nonfinite model data must remain detectable, without invalid reads.
+        x[0].fill_(float("nan"))
+        expected = admission.projection(x, bank, norm=norm, chunk_size=256)
+        actual = encoder.projection(x, bank, norm=norm)
+        for a, b in zip(actual, expected):
+            torch.testing.assert_close(a, b, rtol=0, atol=0, equal_nan=True)
+        x[0].zero_()
+        bank[0, 0] = float("nan")
+        expected = admission.projection(x, bank, norm=norm, chunk_size=256)
+        actual = encoder.projection(x, bank, norm=norm)
+        for a, b in zip(actual, expected):
+            torch.testing.assert_close(a, b, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("page", [32, 832])
+def test_fused_source_gather_preserves_rotary_and_native_page_indirection(page):
+    if not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    from vllm.agentic_kv.research.encoder import gather
+
+    torch.manual_seed(19)
+    native = torch.randn((5, 4, page, 512), device="cuda", dtype=torch.bfloat16)
+    pages = torch.tensor([3, 1, 4], device="cuda")
+    positions = torch.randperm(page * 3, device="cuda")[: page + 17]
+    base = page * 2
+    angle = torch.randn((page * 5, 32), device="cuda")
+    cos, sin = angle.cos(), angle.sin()
+    raw = native[pages[positions // page], 2, positions % page].float()
+    k, v = raw.split(256, -1)
+    a, b = k[:, :64].split(32, -1)
+    c, d = cos[positions + base], sin[positions + base]
+    expected = torch.cat((a * c + b * d, b * c - a * d, k[:, 64:]), -1)
+    key, value = gather(native, pages, positions, 2, base, page, cos, sin)
+    assert torch.equal(key, expected)
+    assert torch.equal(value, v)
+    assert key.stride() == expected.stride()
+    assert value.stride() == v.stride()
+
+
 @pytest.mark.parametrize("queries,sequence,layers", [(1, 72, 1), (3, 145, 2)])
 def test_capacity_budget_matches_the_allocated_buffers(queries, sequence, layers):
     """Startup accounting must follow the actual scratch and metadata layout."""
