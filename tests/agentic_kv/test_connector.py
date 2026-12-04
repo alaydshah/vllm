@@ -1714,7 +1714,9 @@ def test_extension_reuses_compressed_prefix_without_reading_old_native_pages(wit
 
 
 @pytest.mark.parametrize("paged", [False, True])
-def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(paged):
+def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
+    paged, monkeypatch
+):
     """Research selection and packet adaptation must agree with decoded attention."""
     device = _forge_device()
     from vllm.agentic_kv.append_only_bank import AppendOnlyBank
@@ -1761,6 +1763,35 @@ def test_research_save_consumes_observations_and_forge_reads_sparse_corrections(
     assert history is not None
     layer = history["layer"]
     layer.validate(n, device)
+    from vllm.agentic_kv.research import admission
+
+    original_projection = admission.projection
+    original_exact = codec._exact_positions
+
+    def uncached_projection(x, bank, *, norm=None):
+        return original_projection(x, bank)
+
+    def uncached_exact(job, native, head, positions, page_ids):
+        return original_exact(
+            job,
+            native,
+            head,
+            positions,
+            torch.tensor(job.block_ids, device=native.device, dtype=torch.long),
+        )
+
+    with monkeypatch.context() as reference:
+        reference.setattr(admission, "projection", uncached_projection)
+        reference.setattr(codec, "_exact_positions", uncached_exact)
+        expected_layer = codec.encode(job, caches)["layer"]
+    actual_pages = layer.pages if paged else (layer,)
+    expected_pages = expected_layer.pages if paged else (expected_layer,)
+    assert len(actual_pages) == len(expected_pages)
+    for actual, expected_page in zip(actual_pages, expected_pages):
+        for field in ("records", "k_codes", "v_codes", "k_scales", "bank_k", "bank_v"):
+            assert torch.equal(getattr(actual, field), getattr(expected_page, field))
+        assert actual.k_bases == expected_page.k_bases
+        assert actual.v_bases == expected_page.v_bases
     records = (
         torch.cat([p.records for p in layer.pages], dim=1) if paged else layer.records
     )

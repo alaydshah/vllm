@@ -71,6 +71,8 @@ def project_trigger(
     quota_k,
     quota_v,
     prior_selected=None,
+    bank_k_norm=None,
+    bank_v_norm=None,
 ):
     """Extend one owner/head stream against a frozen bank and pick residuals.
 
@@ -91,6 +93,8 @@ def project_trigger(
         quota_k, quota_v: number of tokens that get a K / V residual.
         prior_selected: optional prior ``{'k': carrier, 'v': carrier}`` to reuse
             already packed residual bytes.
+        bank_k_norm, bank_v_norm: Optional precomputed clamped anchor norms;
+            the projection callback must accept ``norm=`` when supplied.
 
     Returns:
         dict with ``stream`` (tensors above), ``selected_residual``
@@ -157,8 +161,16 @@ def project_trigger(
         if key.shape != (end - begin, 256) or value.shape != key.shape:
             raise ValueError("exact append span mismatch")
         # pk/pv: predictions gamma*anchor; kp/vp: parent ids; kc/vc: FP16 gamma.
-        pk, _, kp, kc = projection(key, bank_k)
-        pv, _, vp, vc = projection(value, bank_v)
+        pk, _, kp, kc = (
+            projection(key, bank_k)
+            if bank_k_norm is None
+            else projection(key, bank_k, norm=bank_k_norm)
+        )
+        pv, _, vp, vc = (
+            projection(value, bank_v)
+            if bank_v_norm is None
+            else projection(value, bank_v, norm=bank_v_norm)
+        )
         rk, rv = key - pk, value - pv
         for name, data in [
             ("kp", kp),

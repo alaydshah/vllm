@@ -80,9 +80,8 @@ class ResearchCodec(ResidualCodec):
             packet += (prefix_tokens // self.block_size) * (128 + 4 * 136)
         return len(self.layers) * (packet + 8192 * self.bank.capacity)
 
-    def _exact_positions(self, job, native, head, positions):
+    def _exact_positions(self, job, native, head, positions, page_ids):
         """Read only the appended span. No old exact pages or CPU originals."""
-        page_ids = torch.tensor(job.block_ids, device=native.device, dtype=torch.long)
         raw = native[
             page_ids[positions // self.block_size], head, positions % self.block_size
         ]
@@ -179,7 +178,7 @@ class ResearchCodec(ResidualCodec):
             raise ValueError("append research selection needs actual nonempty moments")
         return moments
 
-    def _seed(self, name, job, native, moments):
+    def _seed(self, name, job, native, moments, page_ids):
         slots = (
             self.bank.new_slots
             if isinstance(self.bank, CPUCodecBank)
@@ -193,7 +192,7 @@ class ResearchCodec(ResidualCodec):
         for head in range(4):
             ids = worker_choose(moments[head, 0].cpu(), count, int(0.7 * count), 27183)
             key, value = self._exact_positions(
-                job, native, head, torch.tensor(ids, device=native.device)
+                job, native, head, torch.tensor(ids, device=native.device), page_ids
             )
 
             def quant(rows, plane):
@@ -287,6 +286,9 @@ class ResearchCodec(ResidualCodec):
             raise ValueError(
                 "research append requires new whole pages and retained suffix"
             )
+        page_ids = torch.tensor(
+            job.block_ids, device=self.anchor.device, dtype=torch.long
+        )
         budget = head_budget(
             [prefix], self.bank.capacity, apportion, target=self.target
         )
@@ -302,7 +304,7 @@ class ResearchCodec(ResidualCodec):
                 [self._moments(job, caches[name], old, layer, h) for h in range(4)]
             )
             if first or (host_bank is not None and host_bank.new_slots):
-                self._seed(name, job, caches[name], moments)
+                self._seed(name, job, caches[name], moments, page_ids)
             bk, bv = (
                 host_bank.projection_bank(name)
                 if host_bank is not None
@@ -315,6 +317,9 @@ class ResearchCodec(ResidualCodec):
             qv = min(added, max(0, budget.value_quotas[0] - old_v))
             heads = []
             for head in range(4):
+                key_bank, value_bank = bk[head], bv[head]
+                key_norm = key_bank.square().sum(-1).clamp_min(1e-20)
+                value_norm = value_bank.square().sum(-1).clamp_min(1e-20)
 
                 def fetch(begin, end, head=head, native=caches[name]):
                     return self._exact_positions(
@@ -322,10 +327,11 @@ class ResearchCodec(ResidualCodec):
                         native,
                         head,
                         torch.arange(begin, end, device=native.device),
+                        page_ids,
                     )
 
                 def positions(ids, plane, head=head, native=caches[name]):
-                    k, v = self._exact_positions(job, native, head, ids)
+                    k, v = self._exact_positions(job, native, head, ids, page_ids)
                     return k if plane == "key" else v
 
                 def pack(rows, plane, bits):
@@ -338,8 +344,10 @@ class ResearchCodec(ResidualCodec):
                         prior={},
                         old_end=0,
                         new_end=added,
-                        bank_k=bk[head],
-                        bank_v=bv[head],
+                        bank_k=key_bank,
+                        bank_v=value_bank,
+                        bank_k_norm=key_norm,
+                        bank_v_norm=value_norm,
                         bank_version="append-only",
                         prior_bank_version="append-only",
                         fetch_exact=fetch,

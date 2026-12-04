@@ -10,6 +10,24 @@ import torch
 from vllm.agentic_kv.attention.forge import DecodeWorkspace, PagedDecodePlan
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_precomputed_projection_norms_preserve_ties_and_half_scales(device):
+    """Reusing invariants must not change anchor choices or encoded FP16 scales."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires GPU")
+    from vllm.agentic_kv.research.admission import projection
+
+    torch.manual_seed(71)
+    x = torch.randn(1137, 256, device=device)
+    bank = torch.randn(7, 256, device=device)
+    bank[0].zero_()
+    bank[2].copy_(bank[1])
+    x[0].zero_()
+    norm = bank.square().sum(-1).clamp_min(1e-20)
+    for actual, expected in zip(projection(x, bank, norm=norm), projection(x, bank)):
+        assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("queries,sequence,layers", [(1, 72, 1), (3, 145, 2)])
 def test_capacity_budget_matches_the_allocated_buffers(queries, sequence, layers):
     """Startup accounting must follow the actual scratch and metadata layout."""

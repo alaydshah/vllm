@@ -5,12 +5,13 @@
 import torch
 
 
-def projection(x, bank):
+def projection(x, bank, *, norm=None):
     """Project each row of ``x`` onto its best single bank anchor.
 
     Args:
         x: fp32 [N, D] rows (D = 256).
         bank: fp32 [A, D] decoded anchors.
+        norm: Optional precomputed squared anchor norms, clamped to 1e-20.
 
     Returns:
         ``(rec, scores, parents, coeff)``: ``rec`` fp32 [N, D] = gamma *
@@ -18,7 +19,8 @@ def projection(x, bank):
         int64 [N]; ``coeff`` fp16 [N] = gamma. Rows are processed in chunks
         of 1024 to bound the [chunk, A] score matrix.
     """
-    norm = bank.square().sum(-1).clamp_min(1e-20)  # ||b_a||^2, guarded against 0
+    if norm is None:
+        norm = bank.square().sum(-1).clamp_min(1e-20)
     rec = torch.empty_like(x)
     scores = torch.empty(len(x), device=x.device)
     parents = torch.empty(len(x), device=x.device, dtype=torch.long)
