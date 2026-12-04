@@ -294,6 +294,42 @@ def test_pending_save_is_a_miss_without_waiting(setup):
     assert connector.get_num_new_matched_tokens(request(), 0) == (0, False)
 
 
+def test_save_admission_receipts_preserve_busy_hold_and_completion(setup):
+    """Observability must neither queue another save nor extend the native hold."""
+    connector, manager, _, _ = setup(24, forge=True, save_tokens=32)
+
+    def finish(name):
+        req = request(name, list(range(35)))
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, 35) is not None
+        req.num_computed_tokens = 35
+        req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        return req, connector.request_finished_all_groups(
+            req, manager.get_block_ids(name)
+        )
+
+    first, result = finish("first")
+    assert result == (True, None)
+    pending = connector._pending_save
+    reserved = connector.history_store.reserved_bytes
+    second, result = finish("second")
+    assert result == (False, None)
+    assert connector.save_admission_counts == {"accepted": 1, "busy": 1}
+    assert connector._pending_save is pending
+    assert connector.history_store.reserved_bytes == reserved
+    connector.update_connector_output(KVConnectorOutput(finished_sending={"first"}))
+    assert connector._pending_save is None
+    assert connector._pending_save_started is None
+    assert connector.history_store.reserved_bytes == 0
+    manager.free(first)
+    manager.free(second)
+    third, result = finish("third")
+    assert result == (True, None)
+    assert connector.save_admission_counts == {"accepted": 2, "busy": 1}
+    connector.update_connector_output(KVConnectorOutput(finished_sending={"third"}))
+    manager.free(third)
+
+
 def test_hybrid_checkpoint_is_reclaimable_after_save_and_rechecked_on_retry(setup):
     admission, manager, _, _ = setup(
         12,

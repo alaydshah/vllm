@@ -3,9 +3,12 @@
 
 """Connector for ready compressed histories and their GPU read leases."""
 
+import json
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import lcm
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -289,6 +292,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         if self._startup and not self._save_tokens:
             raise ValueError("Agentic KV startup requires bounded asynchronous saves")
         self._pending_save: SaveJob | None = None
+        self._pending_save_started: float | None = None
+        self.save_admission_counts: Counter[str] = Counter()
         self._send_save = False
         self._save_caches: dict[str, torch.Tensor] | None = None
         self._cpu_gdn_caches: dict[int, dict[str, tuple[torch.Tensor, ...]]] = {}
@@ -592,14 +597,49 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             request, block_ids[self._save_group] if self._save_group is not None else []
         )
 
+    def _record_save_admission(self, request: "Request", reason: str, **fields) -> None:
+        self.save_admission_counts[reason] += 1
+        if self._save_tokens:
+            logger.info(
+                "AGENTIC_SAVE_ADMISSION %s",
+                json.dumps(
+                    dict(request_id=request.request_id, reason=reason, **fields)
+                ),
+            )
+
+    def _save_source_fields(self, job: SaveJob) -> dict[str, int]:
+        assert self._save_group is not None and self._kv_cache_manager is not None
+        group = self._kv_cache_config.kv_cache_groups[self._save_group]
+        spec = group.kv_cache_spec
+        specs = getattr(spec, "kv_cache_specs", None)
+        page_bytes = (
+            sum(s.page_size_bytes for s in specs.values())
+            if specs is not None
+            else spec.page_size_bytes * len(group.layer_names)
+        )
+        blocks = set(job.source_block_ids or job.block_ids)
+        blocks.discard(self._kv_cache_manager.block_pool.null_block.block_id)
+        return dict(
+            attention_source_blocks=len(blocks),
+            attention_source_bytes=len(blocks) * page_bytes,
+            checkpoint_source_blocks=len({b for _, b in job.gdn_blocks}),
+        )
+
     def _queue_save(self, request: "Request", block_ids: list[int]) -> bool:
+        def decline(reason: str) -> bool:
+            self._record_save_admission(request, reason)
+            return False
+
+        if not self._save_tokens:
+            return decline("disabled")
+        if self._cpu_mode and request.num_preemptions:
+            return decline("preempted_source")
+        if self._pending_save is not None:
+            return decline("busy")
+        if not block_ids:
+            return decline("no_source_blocks")
         if (
-            not self._save_tokens
-            or self._cpu_mode
-            and request.num_preemptions
-            or self._pending_save is not None
-            or not block_ids
-            or request.status
+            request.status
             not in (
                 RequestStatus.FINISHED_STOPPED,
                 RequestStatus.FINISHED_LENGTH_CAPPED,
@@ -610,7 +650,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             or request.prompt_embeds is not None
             or request.lora_request is not None
         ):
-            return False
+            return decline("unsupported_request")
         manager = self._kv_cache_manager
         assert manager is not None
         assert self._save_group is not None
@@ -636,19 +676,19 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             * alignment
         )
         if prefix <= base_tokens:
-            return False
+            return decline("no_new_whole_pages")
         if self._gdn is not None:
             checkpoint = self._gdn.captured.get(request.request_id)
             if checkpoint is None or checkpoint.tokens > prefix:
-                return False
+                return decline("no_compatible_checkpoint")
             prefix = checkpoint.tokens
             if not checkpoint.matches(request.block_hashes[prefix // hash_size - 1]):
-                return False
+                return decline("checkpoint_hash_mismatch")
         if prefix <= base_tokens:
-            return False
+            return decline("no_new_checkpoint_pages")
         source = tuple(block_ids[: (prefix - base_tokens) // page])
         if manager.block_pool.null_block.block_id in source:
-            return False
+            return decline("invalid_source_blocks")
         entry_id = uuid4().hex
         descriptor = HistoryDescriptor(
             entry_id,
@@ -688,7 +728,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                         request.request_id,
                         replacement.entry_id,
                     )
-                    return False
+                    return decline("preserve_published_rows")
         if not self.history_store.reserve(
             entry_id,
             self._save_bytes,
@@ -701,7 +741,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                 and (victim := self.history_store.eviction_candidate()) is not None
             ):
                 self.history_store.evict(victim.entry_id)
-            return False
+            return decline("history_capacity")
         saved_gdn_blocks: tuple[tuple[int, int], ...] = ()
         if self._cpu_mode:
             assert self._gdn is not None
@@ -729,6 +769,13 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
             if self._cpu_mode
             else (),
+        )
+        self._pending_save_started = monotonic()
+        self._record_save_admission(
+            request,
+            "accepted",
+            prefix_tokens=prefix,
+            **self._save_source_fields(self._pending_save),
         )
         self._send_save = True
         return True
@@ -827,12 +874,28 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                     raise
         for req_id in finished_sending:
             if save is not None and req_id == save.request_id:
+                assert self._pending_save_started is not None
+                logger.info(
+                    "AGENTIC_SAVE_COMPLETION %s",
+                    json.dumps(
+                        dict(
+                            request_id=req_id,
+                            pending_seconds=monotonic() - self._pending_save_started,
+                            worker_reported_ready=worker_meta is not None
+                            and any(
+                                d == save.descriptor for d, _ in worker_meta.histories
+                            ),
+                            **self._save_source_fields(save),
+                        )
+                    ),
+                )
                 self.history_store.abort(save.descriptor.entry_id)
                 if self._gdn is not None:
                     self._gdn.discard(req_id)
                 if (released_state := self._admissions.pop(req_id, None)) is not None:
                     self.history_store.release(released_state.lease)
                 self._pending_save = None
+                self._pending_save_started = None
                 continue
             if req_id not in self._awaiting_completion:
                 raise ValueError("unexpected history reader completion")
