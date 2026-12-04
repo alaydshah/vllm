@@ -1,8 +1,15 @@
 # Worker statistics storage
 
 This opt-in pool owns fixed-capacity storage and GPU completion holds. It does
-not manage request execution, sampling or model success. The mixed-attention
-worker is still unavailable, so native serving remains disabled.
+not manage request execution, sampling or model success. The direct-statistics
+producer/pool is component-tested but is not activated in the current CPU-bank
+serving configuration.
+
+The current research startup installs `QueryObservations`: foreground sampled
+query/output-energy capture followed by background statistics replay. That
+serving path is separate from the direct-sum producer described here. Forge
+decode has an optional direct-statistics adapter; dense attention and prefill
+still need compatible live producers before replacing replay end to end.
 
 ## Ownership instead of request phases
 
