@@ -3,6 +3,7 @@
 
 """Native block references paired with immutable saved-history generations."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -120,6 +121,42 @@ class ResidentGDN:
     def publish(self, request_id: str, entry_id: str, key: HistoryKey) -> None:
         self.validate_publication(request_id, entry_id, key)
         self.published[entry_id] = (key, self.captured.pop(request_id))
+
+    def adopt_restored(
+        self,
+        entry_id: str,
+        key: HistoryKey,
+        blocks: Mapping[int, "KVCacheBlock"],
+    ) -> None:
+        """Take the caller's private block holds after GPU restore completion.
+
+        The connector establishes payload/checkpoint coherence and GPU readiness
+        before calling. Success transfers one existing hold per group, without
+        touching the pool. Rejection leaves every hold with the caller. Restored
+        state is never advertised through the exact native prefix cache.
+        """
+        if (
+            not entry_id
+            or entry_id in self.published
+            or len(self.published) >= self.published_capacity
+            or not self.groups
+            or blocks.keys() != self.groups
+            or key.hash_block_size != self.pool.hash_block_size
+            or not 0 < key.prefix_tokens <= self.max_tokens
+            or key.prefix_tokens % self.alignment
+            or len({block.block_id for block in blocks.values()}) != len(blocks)
+            or any(
+                not 0 <= block.block_id < len(self.pool.blocks)
+                or self.pool.blocks[block.block_id] is not block
+                or not self.pool.is_block_writable(block)
+                for block in blocks.values()
+            )
+        ):
+            raise ValueError("restored GDN requires coherent private block ownership")
+        self.published[entry_id] = (
+            key,
+            GDNCheckpoint(key.prefix_tokens, dict(blocks), approximate=True),
+        )
 
     def discard_history(self, entry_id: str) -> None:
         if (entry := self.published.pop(entry_id, None)) is not None:
