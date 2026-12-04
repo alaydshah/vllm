@@ -149,15 +149,52 @@ def install_worker(
         ResidentDecode(
             connector.namespace,
             planner,
-            capacity_bytes=connector.history_store.capacity_bytes,
-            max_entries=connector.history_store.storage_max_entries,
+            capacity_bytes=connector._cpu_gpu_capacity
+            if connector._cpu_mode
+            else connector.history_store.capacity_bytes,
+            max_entries=connector._cpu_gpu_entries
+            if connector._cpu_mode
+            else connector.history_store.storage_max_entries,
         )
     )
-    bank = (
-        AppendOnlyBank(layer_names, bank_capacity, device)
-        if codec_name in ("append_only", "research")
-        else None
-    )
+    bank: AppendOnlyBank | None
+    if connector._cpu_mode:
+        from vllm.agentic_kv.cpu_checkpoint_storage import (
+            CHECKPOINT_STORAGE_WORKSPACE_BYTES,
+            CPUCheckpointStorage,
+        )
+        from vllm.agentic_kv.cpu_codec_bank import CPUCodecBank
+        from vllm.agentic_kv.cpu_storage import CPUHistoryStorage
+
+        storage = CPUHistoryStorage(
+            layer_names,
+            page,
+            connector._cpu_bytes - CHECKPOINT_STORAGE_WORKSPACE_BYTES,
+            connector.history_store.max_entries,
+            bank_capacity,
+            device,
+            connector._cpu_gdn_caches,
+        )
+        storage.checkpoint_store = CPUCheckpointStorage(
+            storage.cache, storage._gdn_sources, device
+        )
+        storage.gpu_output_budget = connector._save_bytes
+        bank = CPUCodecBank(
+            layer_names,
+            bank_capacity,
+            device,
+            storage.anchor_bank,
+            restore_anchors=storage.restore_anchors,
+            serialize_anchors=storage.serialize_anchors,
+        )
+        storage.bind_bank(bank)
+        connector._cpu_storage = storage
+    else:
+        bank = (
+            AppendOnlyBank(layer_names, bank_capacity, device)
+            if codec_name in ("append_only", "research")
+            else None
+        )
     codec: ResidualCodec
     if codec_name == "research":
         from vllm.agentic_kv.research.codec import ResearchCodec

@@ -10,6 +10,7 @@ and encodes only the new span.
 
 import json
 from collections import deque
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -17,6 +18,7 @@ import torch
 from vllm.agentic_kv.append_only_bank import AppendOnlyBank
 from vllm.agentic_kv.attention.pages import PagedHistoryLayer, split_new_pages
 from vllm.agentic_kv.attention.plans import ForgeHistoryLayer
+from vllm.agentic_kv.cpu_codec_bank import CPUCodecBank
 from vllm.agentic_kv.research import admission, gpu_codec
 from vllm.agentic_kv.research.allocation import apportion, worker_choose
 from vllm.agentic_kv.research.budget_policy import BudgetInfeasible, head_budget
@@ -59,6 +61,8 @@ class ResearchCodec(ResidualCodec):
             raise ValueError("research save completion does not own its observation")
         self.observations.release(self.pending)
         self.pending = None
+        if isinstance(self.bank, CPUCodecBank):
+            self.bank.end_encode()
 
     def candidate_bytes(self, prefix_tokens):
         try:
@@ -176,7 +180,12 @@ class ResearchCodec(ResidualCodec):
         return moments
 
     def _seed(self, name, job, native, moments):
-        count = self.bank.capacity
+        slots = (
+            self.bank.new_slots
+            if isinstance(self.bank, CPUCodecBank)
+            else tuple(range(self.bank.capacity))
+        )
+        count = len(slots)
         if moments.shape[-1] < count:
             raise ValueError("prefix shorter than anchor capacity")
         all_k = []
@@ -199,8 +208,8 @@ class ResearchCodec(ResidualCodec):
         ks, vs = torch.stack(all_k), torch.stack(all_v)
         if not torch.isfinite(ks).all() or not torch.isfinite(vs).all():
             raise ValueError("nonfinite research anchor payload")
-        for slot in range(count):
-            self.bank.stage(name, slot, ks[:, slot], vs[:, slot])
+        for index, slot in enumerate(slots):
+            self.bank.stage(name, slot, ks[:, index], vs[:, index])
 
     def _packet(self, heads, old):
         added = heads[0]["stream"]["kp"].numel()
@@ -281,6 +290,9 @@ class ResearchCodec(ResidualCodec):
         budget = head_budget(
             [prefix], self.bank.capacity, apportion, target=self.target
         )
+        host_bank = self.bank if isinstance(self.bank, CPUCodecBank) else None
+        if host_bank is not None:
+            host_bank.begin_encode(added)
         first = self.bank.size == 0
         layers: dict[str, ForgeHistoryLayer | PagedHistoryLayer] = {}
         summaries = []
@@ -289,9 +301,13 @@ class ResearchCodec(ResidualCodec):
             moments = torch.stack(
                 [self._moments(job, caches[name], old, layer, h) for h in range(4)]
             )
-            if first:
+            if first or (host_bank is not None and host_bank.new_slots):
                 self._seed(name, job, caches[name], moments)
-            bk, bv = self.bank.layers[name]
+            bk, bv = (
+                host_bank.projection_bank(name)
+                if host_bank is not None
+                else self.bank.layers[name]
+            )
             bk = self.bank.unpack_key(bk)
             old_k = 0 if old is None else old.correction_count(True)
             old_v = 0 if old is None else old.correction_count(False)
@@ -337,6 +353,12 @@ class ResearchCodec(ResidualCodec):
                         quota_v=qv,
                     )
                 )
+            if host_bank is not None:
+                for head in heads:
+                    for field in ("kp", "vp"):
+                        head["stream"][field] = host_bank.active_ids[
+                            head["stream"][field].long()
+                        ]
             records, kcodes, vcodes, kscale, kbases, vbases = self._packet(
                 heads, None if self.paged_history else old
             )
@@ -361,6 +383,20 @@ class ResearchCodec(ResidualCodec):
             if self.paged_history:
                 if old is not None and not isinstance(old, PagedHistoryLayer):
                     raise ValueError("cannot extend flat history in paged mode")
+                if host_bank is not None and old is not None:
+                    # CPU histories own immutable anchors. The temporary encoder
+                    # mirror has identical old slots but a new allocation. Share
+                    # old records/corrections while rebinding only bank metadata.
+                    pages = tuple(
+                        replace(page, bank_k=encoded.bank_k, bank_v=encoded.bank_v)
+                        for page in old.pages
+                    )
+                    old = replace(
+                        old,
+                        pages=pages,
+                        payloads=(old.table, encoded.bank_k, encoded.bank_v)
+                        + tuple(t for page in pages for t in page.tensors[:4]),
+                    )
                 layers[name] = PagedHistoryLayer.append(
                     split_new_pages(encoded, self.block_size), old
                 )
@@ -376,7 +412,9 @@ class ResearchCodec(ResidualCodec):
                     new_value_quota=qv,
                 )
             )
-        if first:
+        if host_bank is not None:
+            host_bank.commit_encoded()
+        elif first:
             self.bank.commit(self.bank.capacity)
         receipt = dict(
             request_id=job.request_id,
@@ -384,6 +422,9 @@ class ResearchCodec(ResidualCodec):
             base_tokens=old_end,
             encoded_tokens=added,
             anchors=self.bank.size,
+            bank_placement="cpu-authoritative"
+            if host_bank is not None
+            else "gpu-resident",
             layers=summaries,
             collector=self.observations.receipts.copy(),
             policy="append-only-research-per-token",

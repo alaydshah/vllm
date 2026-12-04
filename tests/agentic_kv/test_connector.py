@@ -2030,3 +2030,222 @@ def test_page_table_preserves_sparse_attention_and_shared_prefix_after_retiremen
         torch.testing.assert_close(before, after, rtol=0, atol=0)
     resident.retire(new_desc)
     assert resident.resident_bytes == 0
+
+
+@pytest.mark.parametrize("allocated", [False, True])
+def test_restored_gdn_ownership_transfers_without_touch_and_survives_native_cancel(
+    setup, allocated
+):
+    from vllm.v1.core.external_prefix_manager import register_external_prefix_coverage
+
+    connector, manager, _, _ = setup(
+        64, forge=True, gdn=True, retain_gdn=True, save_tokens=32
+    )
+    gdn, pool = connector._gdn, manager.block_pool
+    resumed = request("cpu-return", list(range(35)))
+    key = HistoryKey(connector.namespace, 16, 32, resumed.block_hashes[1])
+    block = pool.get_new_blocks(1)[0]
+    gdn.adopt_restored("cpu-history", key, {1: block})
+    checkpoint = gdn.lookup(32, key.prefix_hash, entry_id="cpu-history")
+    assert checkpoint is not None and checkpoint.approximate
+    assert block.ref_cnt == 1 and block.block_hash is None
+    register_external_prefix_coverage(
+        manager, resumed, 32, gdn_blocks=checkpoint.blocks
+    )
+    if allocated:
+        assert manager.allocate_slots(resumed, 3, num_external_computed_tokens=32)
+        assert block.ref_cnt == 2  # Provider hold plus native request adoption.
+        gdn.discard_history("cpu-history")
+        assert block.ref_cnt == 1  # Native request remains the source's owner.
+    manager.free(resumed)  # Cancellation uses native cleanup in either phase.
+    if not allocated:
+        assert block.ref_cnt == 1
+        gdn.discard_history("cpu-history")
+    gdn.discard_history("cpu-history")  # Stale disposal is idempotent.
+    assert block.ref_cnt == 0 and block.block_hash is None
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "groups",
+        "duplicate-block",
+        "foreign",
+        "unheld",
+        "shared",
+        "cached",
+        "hash-size",
+        "unaligned",
+        "too-long",
+        "entry",
+    ],
+)
+def test_restored_gdn_rejects_incoherent_destination_without_taking_holds(invalid):
+    from vllm.agentic_kv.gdn import ResidentGDN
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
+
+    pool = BlockPool(20, True, 16)
+    foreign = BlockPool(20, True, 16)
+    gdn = ResidentGDN(pool, (1, 2), 1, 32, 64)
+    a, b = pool.get_new_blocks(2)
+    blocks = {1: a, 2: b}
+    key, entry = HistoryKey("model", 16, 32, b"prefix"), "restored"
+    if invalid == "groups":
+        blocks.pop(2)
+    elif invalid == "duplicate-block":
+        blocks[2] = a
+    elif invalid == "foreign":
+        blocks[2] = foreign.get_new_blocks(1)[0]
+    elif invalid == "unheld":
+        blocks[2] = pool.blocks[-1]
+    elif invalid == "shared":
+        pool.touch([a])
+    elif invalid == "cached":
+        a.set_block_hash(make_block_hash_with_group_id(BlockHash(b"cached"), 1), 32)
+    elif invalid == "hash-size":
+        key = replace(key, hash_block_size=8)
+    elif invalid == "unaligned":
+        key = replace(key, prefix_tokens=48)
+    elif invalid == "too-long":
+        key = replace(key, prefix_tokens=96)
+    elif invalid == "entry":
+        entry = ""
+    refs = a.ref_cnt, b.ref_cnt
+    with pytest.raises(ValueError, match="private block ownership"):
+        gdn.adopt_restored(entry, key, blocks)
+    assert gdn.published == {} and (a.ref_cnt, b.ref_cnt) == refs
+    a.reset_hash()
+    pool.free_blocks([a] * a.ref_cnt + [b] * b.ref_cnt)
+
+
+def test_restored_gdn_duplicate_or_capacity_failure_preserves_existing_generation():
+    from vllm.agentic_kv.gdn import ResidentGDN
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(12, True, 16)
+    gdn = ResidentGDN(pool, (1,), 1, 16, 64)
+    original, candidate = pool.get_new_blocks(2)
+    key = HistoryKey("model", 16, 32, b"prefix")
+    gdn.adopt_restored("ready", key, {1: original})
+    for entry in ("ready", "other"):
+        with pytest.raises(ValueError, match="private block ownership"):
+            gdn.adopt_restored(entry, key, {1: candidate})
+        assert original.ref_cnt == candidate.ref_cnt == 1
+    assert gdn.lookup(32, b"other", entry_id="ready") is None
+    assert gdn.lookup(32, key.prefix_hash, entry_id="ready").blocks == {1: original}
+    gdn.close()
+    assert original.ref_cnt == 0 and candidate.ref_cnt == 1
+    pool.free_blocks([candidate])
+
+
+def test_cpu_preemption_quarantines_checkpoint_sources_and_rejects_later_save(setup):
+    from vllm.agentic_kv.cpu_checkpoints import CPUCheckpointCopies
+
+    connector, manager, _, _ = setup(
+        64, forge=True, gdn=True, retain_gdn=True, save_tokens=32
+    )
+    connector._cpu_mode = True
+    connector._cpu_copies = CPUCheckpointCopies(connector._gdn, 2)
+    req = request("preempted-source", list(range(35)))
+    manager.new_step_starts()
+    assert manager.allocate_slots(req, 16) is not None
+    offers = manager.take_boundary_state_offloads()
+    output = SchedulerOutput.make_empty()
+    output.kv_connector_block_state = SimpleNamespace(
+        req_ids={req.request_id}, boundary_state_offloads=offers
+    )
+    first = connector.build_connector_meta(output)
+    (ticket,) = first.checkpoint_copies
+    source = manager.block_pool.blocks[ticket.gdn_blocks[0][1]]
+    original_refs = source.ref_cnt
+    assert original_refs >= 2
+
+    # Native preemption drops its ownership; the asynchronous copy still owns
+    # one extra reference until the worker acknowledges its completion fence.
+    output.preempted_req_ids = {req.request_id}
+    preempted = connector.build_connector_meta(output)
+    assert preempted.discarded_checkpoint_sources == (req.request_id,)
+    assert preempted.checkpoint_copies == ()
+    assert req.request_id not in connector._gdn.captured
+    assert source.ref_cnt == original_refs - 1
+    manager.free(req)
+    assert source.ref_cnt == 1
+
+    # The worker quarantines snapshots before processing further copy commands.
+    checkpoint_store = Mock()
+    connector._cpu_storage = SimpleNamespace(checkpoint_store=checkpoint_store)
+    connector.bind_connector_metadata(preempted)
+    connector.start_load_kv(None)
+    checkpoint_store.discard_request.assert_called_once_with(req.request_id)
+    checkpoint_store.submit.assert_not_called()
+    connector.clear_connector_metadata()
+    connector._cpu_storage = None
+
+    # A recomputed boundary has a different source. It must not be offered under
+    # the old request+position identity, either before or after the old D2H ack.
+    req.num_preemptions += 1
+    manager.new_step_starts()
+    assert manager.allocate_slots(req, 16) is not None
+    output.preempted_req_ids = set()
+    output.kv_connector_block_state.boundary_state_offloads = (
+        manager.take_boundary_state_offloads()
+    )
+    assert connector.build_connector_meta(output).checkpoint_copies == ()
+    assert connector._cpu_copies.acknowledge(ticket)
+    assert source.ref_cnt == 0
+    assert connector.build_connector_meta(output).checkpoint_copies == ()
+    assert req.request_id not in connector._gdn.captured
+    req.num_computed_tokens = 32
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    assert connector.request_finished_all_groups(
+        req, manager.get_block_ids(req.request_id)
+    ) == (False, None)
+    assert connector._pending_save is None
+    assert req.request_id not in connector._cpu_preempted_sources
+    manager.free(req)
+
+
+def test_stale_cpu_stage_failure_does_not_evict_new_generation_or_request_lease(setup):
+    from vllm.agentic_kv.cpu_placement import CPUPlacement
+
+    connector, manager, _, _ = setup(
+        64, forge=True, gdn=True, retain_gdn=True, save_tokens=64
+    )
+    req = request("waiting-for-stage")
+    history = publish(connector, req)
+    descriptor = HistoryDescriptor.from_history(history)
+    placement = CPUPlacement(connector._gdn, 1024, 1)
+    connector._cpu_placement = placement
+    connector._cpu_gpu_sizes[history.entry_id] = 100
+    assert placement.ensure(descriptor, 100, lambda _: False) == "pending"
+    (old,), _ = placement.take_operations()
+    assert placement.acknowledge_stage(old, False)
+    assert placement.ensure(descriptor, 100, lambda _: False) == "pending"
+    (current,), _ = placement.take_operations()
+    lease = connector.history_store.acquire_matching(
+        req.request_id, connector.namespace, req.block_hashes, 16, req.num_tokens
+    )
+    assert lease is not None
+    admission = SimpleNamespace(lease=lease, submitted=False)
+    connector._admissions[req.request_id] = admission
+
+    # A delayed duplicate failure belongs to the previous operation generation.
+    connector.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=AgenticKVReady((), staged=((old, False, 0),))
+        )
+    )
+    assert connector._admissions[req.request_id] is admission
+    assert connector.history_store.is_leased(history.entry_id)
+    assert connector._cpu_gpu_sizes[history.entry_id] == 100
+    assert connector.history_store.disposable() == ()
+    assert placement.reserved_bytes == 100 and placement.contains(descriptor)
+    assert placement.acknowledge_stage(current, True, 100)
+    assert placement.lookup_ready(descriptor) == current
+    connector.history_store.release(lease)
+    connector._admissions.clear()
+    assert placement.retire(descriptor, connector.history_store.is_leased)
+    _, (retired,) = placement.take_operations()
+    assert placement.acknowledge_disposed(retired)

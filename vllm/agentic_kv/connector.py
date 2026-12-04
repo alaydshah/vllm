@@ -9,6 +9,8 @@ from math import lcm
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from vllm.agentic_kv.cpu_checkpoints import CopyTicket, CPUCheckpointCopies
+from vllm.agentic_kv.cpu_placement import CPUPlacement, RetireTicket, StageTicket
 from vllm.agentic_kv.gdn import ResidentGDN
 from vllm.agentic_kv.history import (
     HistoryDescriptor,
@@ -33,13 +35,14 @@ from vllm.v1.core.external_prefix_manager import (
     register_external_prefix_coverage,
     withdraw_external_prefix_coverage,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroupRole
+from vllm.v1.kv_cache_interface import KVCacheGroupRole, MambaSpec
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     import torch
 
     from vllm.agentic_kv.attention.plans import HistoryLayer
+    from vllm.agentic_kv.cpu_storage import CPUHistoryStorage
     from vllm.agentic_kv.research.observations import QueryObservations
     from vllm.agentic_kv.save import SaveCodec
     from vllm.agentic_kv.worker import ResidentDecode
@@ -59,6 +62,10 @@ class AgenticKVMetadata(KVConnectorMetadata):
     continuing_histories: dict[str, HistoryDescriptor] = field(default_factory=dict)
     save_job: SaveJob | None = None
     retired_histories: tuple[HistoryDescriptor, ...] = ()
+    stages: tuple[StageTicket, ...] = ()
+    retired_gpu: tuple[RetireTicket, ...] = ()
+    checkpoint_copies: tuple[CopyTicket, ...] = ()
+    discarded_checkpoint_sources: tuple[str, ...] = ()
 
     def get_external_prefix_lengths(self) -> dict[str, int]:
         return {
@@ -71,6 +78,10 @@ class AgenticKVMetadata(KVConnectorMetadata):
 class AgenticKVReady(KVConnectorWorkerMetadata):
     histories: tuple[tuple[HistoryDescriptor, int], ...]
     disposed: tuple[HistoryDescriptor, ...] = ()
+    gpu_sizes: tuple[tuple[str, int], ...] = ()
+    staged: tuple[tuple[StageTicket, bool, int], ...] = ()
+    gpu_disposed: tuple[RetireTicket, ...] = ()
+    copied_checkpoints: tuple[CopyTicket, ...] = ()
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         raise ValueError("Agentic KV readiness requires exactly one worker")
@@ -139,6 +150,15 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._research_observations: QueryObservations | None = None
         self._ready_histories: list[tuple[HistoryDescriptor, int]] = []
         self._disposed_histories: list[HistoryDescriptor] = []
+        self._cpu_storage: CPUHistoryStorage | None = None
+        self._cpu_placement: CPUPlacement | None = None
+        self._cpu_copies: CPUCheckpointCopies | None = None
+        self._cpu_copy_results: list[CopyTicket] = []
+        self._cpu_preempted_sources: set[str] = set()
+        self._cpu_gpu_sizes: dict[str, int] = {}
+        self._cpu_stage_results: list[tuple[StageTicket, bool, int]] = []
+        self._cpu_gpu_disposed: list[RetireTicket] = []
+        self._cpu_stage_commands: list[StageTicket] = []
         if not vllm_config.use_v2_model_runner or vllm_config.speculative_config:
             raise ValueError("Agentic KV requires v2 runner without speculation")
         parallel = vllm_config.parallel_config
@@ -179,10 +199,53 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._retain_gdn = extra.get("resident_retain_gdn_checkpoints", False)
         if type(self._retain_gdn) is not bool:
             raise ValueError("resident_retain_gdn_checkpoints must be a boolean")
+        self._cpu_bytes = extra.get("cpu_bank_bytes", 0)
+        self._cpu_mode = bool(self._cpu_bytes)
+        self._cpu_gpu_entries = extra.get("cpu_gpu_max_entries", 2)
+        if (
+            type(self._cpu_bytes) is not int
+            or self._cpu_bytes < 0
+            or type(self._cpu_gpu_entries) is not int
+            or self._cpu_gpu_entries <= 0
+        ):
+            raise ValueError("CPU bank requires bounded host and GPU capacities")
+        if self._cpu_mode and (
+            not self._retain_gdn
+            or extra.get("resident_save_codec") != "research"
+            or extra.get("resident_compressed_pages") is not True
+            or plan is None
+        ):
+            raise ValueError("CPU bank requires paged research encoding and paired GDN")
+        self._cpu_gpu_capacity = (
+            plan.history_bytes - extra.get("resident_save_candidate_bytes", 0)
+            if self._cpu_mode and plan is not None
+            else 0
+        )
+        if self._cpu_mode and self._cpu_gpu_capacity <= 0:
+            raise ValueError(
+                "GPU bank budget must cover encoder output and staged histories"
+            )
+        cpu_directory_bytes = self._cpu_bytes
+        if self._cpu_mode:
+            from vllm.agentic_kv.cpu_storage import CPU_STORAGE_WORKSPACE_BYTES
+
+            cpu_directory_bytes -= CPU_STORAGE_WORKSPACE_BYTES
+            if cpu_directory_bytes <= 0:
+                raise ValueError(
+                    "CPU bank budget must include fixed transfer workspace"
+                )
         self.history_store = HistoryStore(
-            plan.history_bytes if plan is not None else extra["history_capacity_bytes"],
+            max(
+                cpu_directory_bytes,
+                extra.get("resident_save_candidate_bytes", 0)
+                * (extra["history_max_entries"] + 1),
+            )
+            if self._cpu_mode
+            else plan.history_bytes
+            if plan is not None
+            else extra["history_capacity_bytes"],
             extra["history_max_entries"],
-            replacement_slots=int(self._retain_gdn),
+            replacement_slots=int(self._retain_gdn and not self._cpu_mode),
         )
         self._admissions: dict[str, _Admission] = {}
         self._awaiting_completion: set[str] = set()
@@ -228,6 +291,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._pending_save: SaveJob | None = None
         self._send_save = False
         self._save_caches: dict[str, torch.Tensor] | None = None
+        self._cpu_gdn_caches: dict[int, dict[str, tuple[torch.Tensor, ...]]] = {}
         self._saver: AsyncSave | None = None
 
     @property
@@ -235,8 +299,11 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     def has_pending_push_work(self) -> bool:
-        return self._pending_save is not None or (
-            self._retain_gdn and bool(self.history_store.disposable())
+        return (
+            (self._cpu_copies is not None and self._cpu_copies.pending_work)
+            or (self._cpu_placement is not None and self._cpu_placement.pending_work)
+            or self._pending_save is not None
+            or (self._retain_gdn and bool(self.history_store.disposable()))
         )
 
     def has_pending_block_frees(self) -> bool:
@@ -283,7 +350,11 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                 lcm(pool.hash_block_size, *(g.block_size for g in groups)),
                 min(self._save_tokens, kv_cache_manager.max_model_len - 1),
                 published_capacity=(
-                    self.history_store.storage_max_entries if self._retain_gdn else 0
+                    self._cpu_gpu_entries
+                    if self._cpu_mode
+                    else self.history_store.storage_max_entries
+                    if self._retain_gdn
+                    else 0
                 ),
                 native_headroom=headroom,
             )
@@ -295,11 +366,22 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                     self._gdn.max_pinned_blocks,
                     headroom,
                 )
+        if self._cpu_mode:
+            assert self._gdn is not None
+            self._cpu_placement = CPUPlacement(
+                self._gdn,
+                self._cpu_gpu_capacity,
+                self._cpu_gpu_entries,
+                native_headroom=headroom,
+            )
+            self._cpu_copies = CPUCheckpointCopies(
+                self._gdn, 2, native_headroom=headroom
+            )
         super().bind_kv_cache_manager(kv_cache_manager)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         manager = self._kv_cache_manager
         assert manager is not None
         req_id = request.request_id
@@ -333,6 +415,29 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if lease is None:
             return 0, False
+        if self._cpu_mode:
+            descriptor = HistoryDescriptor.from_history(lease.history)
+            estimate = self._cpu_gpu_sizes.get(descriptor.entry_id)
+            if (
+                estimate is None
+                or request.resumable
+                or request.num_prompt_tokens - lease.history.prefix_tokens
+                > self._resident_prefill_max_queries
+            ):
+                self.history_store.release(lease)
+                self._admissions.pop(req_id, None)
+                return 0, False
+            assert self._cpu_placement is not None
+            self._admissions.setdefault(req_id, _Admission(lease))
+            status = self._cpu_placement.ensure(
+                descriptor, estimate, self.history_store.is_leased
+            )
+            if status != "ready":
+                if status == "pending":
+                    return None, False
+                self.history_store.release(lease)
+                del self._admissions[req_id]
+                return 0, False
         gdn_blocks = None
         if self._gdn is not None:
             key = lease.history.key
@@ -387,6 +492,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> AgenticKVMetadata:
         if self._gdn is not None:
             preempted = scheduler_output.preempted_req_ids or set()
+            if self._cpu_mode:
+                self._cpu_preempted_sources.update(preempted)
             for req_id in preempted:
                 self._gdn.discard(req_id)
             blocks = scheduler_output.kv_connector_block_state
@@ -400,13 +507,22 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                             and self._admissions[req_id].use_external
                         )
                         and req_id not in preempted
+                        and req_id not in self._cpu_preempted_sources
                         and req_id not in scheduler_output.finished_req_ids
                     ):
+                        prior = self._gdn.captured.get(req_id)
                         self._gdn.capture(
                             req_id,
                             offers,
                             approximate=req_id in self._admissions,
                         )
+                        checkpoint = self._gdn.captured.get(req_id)
+                        if (
+                            self._cpu_copies is not None
+                            and checkpoint is not None
+                            and checkpoint is not prior
+                        ):
+                            self._cpu_copies.capture(req_id, checkpoint)
         histories = {}
         for req in scheduler_output.scheduled_new_reqs:
             state = self._admissions.get(req.req_id)
@@ -424,21 +540,33 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                 continuing[req_id] = HistoryDescriptor.from_history(state.lease.history)
         save_job = self._pending_save if self._send_save else None
         self._send_save = False
+        retired = []
+        for history in self.history_store.disposable() if self._retain_gdn else ():
+            descriptor = HistoryDescriptor.from_history(history)
+            if self._cpu_placement is not None and self._cpu_placement.contains(
+                descriptor
+            ):
+                self._cpu_placement.retire(descriptor, self.history_store.is_leased)
+            else:
+                retired.append(descriptor)
+        stages, retired_gpu = (
+            self._cpu_placement.take_operations() if self._cpu_placement else ((), ())
+        )
         return AgenticKVMetadata(
             histories,
             continuing,
             save_job,
-            tuple(
-                HistoryDescriptor.from_history(h)
-                for h in self.history_store.disposable()
-            )
-            if self._retain_gdn
-            else (),
+            tuple(retired),
+            stages,
+            retired_gpu,
+            self._cpu_copies.take_operations() if self._cpu_copies else (),
+            tuple(scheduler_output.preempted_req_ids or ()) if self._cpu_mode else (),
         )
 
     def request_finished(
         self, request: "Request", block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
+        self._cpu_preempted_sources.discard(request.request_id)
         state = self._admissions.get(request.request_id)
         if state is None:
             queued = self._queue_save(request, block_ids)
@@ -467,6 +595,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
     def _queue_save(self, request: "Request", block_ids: list[int]) -> bool:
         if (
             not self._save_tokens
+            or self._cpu_mode
+            and request.num_preemptions
             or self._pending_save is not None
             or not block_ids
             or request.status
@@ -562,9 +692,23 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         if not self.history_store.reserve(
             entry_id,
             self._save_bytes,
-            replaces=replacement.entry_id if self._retain_gdn and replacement else None,
+            replaces=replacement.entry_id
+            if self._retain_gdn and replacement and not self._cpu_mode
+            else None,
         ):
+            if (
+                self._cpu_mode
+                and (victim := self.history_store.eviction_candidate()) is not None
+            ):
+                self.history_store.evict(victim.entry_id)
             return False
+        saved_gdn_blocks: tuple[tuple[int, int], ...] = ()
+        if self._cpu_mode:
+            assert self._gdn is not None
+            saved_gdn_blocks = tuple(
+                (g, b.block_id)
+                for g, b in self._gdn.captured[request.request_id].blocks.items()
+            )
         self._pending_save = SaveJob(
             request.request_id,
             descriptor,
@@ -573,6 +717,18 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             HistoryDescriptor.from_history(base) if base is not None else None,
             tuple(block_ids),
             computed,
+            saved_gdn_blocks,
+            tuple(
+                HistoryKey(
+                    self.namespace,
+                    hash_size,
+                    tokens,
+                    request.block_hashes[tokens // hash_size - 1],
+                )
+                for tokens in range(base_tokens + page, prefix + 1, page)
+            )
+            if self._cpu_mode
+            else (),
         )
         self._send_save = True
         return True
@@ -584,11 +740,34 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         if worker_meta is not None:
             if not isinstance(worker_meta, AgenticKVReady):
                 raise TypeError("unexpected Agentic KV readiness metadata")
+            self._cpu_gpu_sizes.update(worker_meta.gpu_sizes)
+            if self._cpu_copies is not None:
+                for copy_ticket in worker_meta.copied_checkpoints:
+                    self._cpu_copies.acknowledge(copy_ticket)
+            if self._cpu_placement is not None:
+                for ticket, success, num_bytes in worker_meta.staged:
+                    accepted = self._cpu_placement.acknowledge_stage(
+                        ticket, success, num_bytes
+                    )
+                    if accepted and not success:
+                        self._cpu_gpu_sizes.pop(ticket.descriptor.entry_id, None)
+                        for req_id, state in tuple(self._admissions.items()):
+                            if (
+                                state.lease.history.entry_id
+                                == ticket.descriptor.entry_id
+                                and not state.submitted
+                            ):
+                                self.history_store.release(state.lease)
+                                del self._admissions[req_id]
+                        self.history_store.evict(ticket.descriptor.entry_id)
+                for retire_ticket in worker_meta.gpu_disposed:
+                    self._cpu_placement.acknowledge_disposed(retire_ticket)
             for descriptor in worker_meta.disposed:
                 for history in self.history_store.disposable():
                     if HistoryDescriptor.from_history(history) == descriptor:
-                        if self._gdn is not None:
+                        if self._gdn is not None and not self._cpu_mode:
                             self._gdn.discard_history(history.entry_id)
+                        self._cpu_gpu_sizes.pop(history.entry_id, None)
                         self.history_store.confirm_disposed(history)
                         break
             for descriptor, num_bytes in worker_meta.histories:
@@ -610,7 +789,7 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                         or save.request_id not in finished_sending
                     ):
                         raise ValueError("ready save does not match its native hold")
-                    if self._retain_gdn:
+                    if self._retain_gdn and not self._cpu_mode:
                         assert self._gdn is not None and history.key is not None
                         self._gdn.validate_publication(
                             save.request_id, job_id, history.key
@@ -618,7 +797,10 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                     self.history_store.publish(job_id, history)
                     if self._retain_gdn:
                         assert self._gdn is not None and history.key is not None
-                        self._gdn.publish(save.request_id, job_id, history.key)
+                        if self._cpu_mode:
+                            self._gdn.discard(save.request_id)
+                        else:
+                            self._gdn.publish(save.request_id, job_id, history.key)
                     logger.debug(
                         "Agentic KV published request=%s history=%s prefix=%d bytes=%d",
                         save.request_id,
@@ -627,9 +809,16 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                         num_bytes,
                     )
                     continue
-                if self._gdn is not None:
+                if self._gdn is not None and not self._cpu_mode:
                     raise ValueError("hybrid readiness requires a native checkpoint")
                 if not self.history_store.reserve(job_id, num_bytes):
+                    if self._cpu_mode:
+                        self._cpu_gpu_sizes.pop(job_id, None)
+                        if (
+                            victim := self.history_store.eviction_candidate()
+                        ) is not None:
+                            self.history_store.evict(victim.entry_id)
+                        continue
                     raise ValueError("ready history exceeds scheduler capacity")
                 try:
                     self.history_store.publish(job_id, history)
@@ -641,8 +830,8 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self.history_store.abort(save.descriptor.entry_id)
                 if self._gdn is not None:
                     self._gdn.discard(req_id)
-                if (state := self._admissions.pop(req_id, None)) is not None:
-                    self.history_store.release(state.lease)
+                if (released_state := self._admissions.pop(req_id, None)) is not None:
+                    self.history_store.release(released_state.lease)
                 self._pending_save = None
                 continue
             if req_id not in self._awaiting_completion:
@@ -679,6 +868,30 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._resident_decode = worker
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]) -> None:
+        if self._cpu_mode:
+            for group_id in self._gdn_groups:
+                names = self._kv_cache_config.kv_cache_groups[group_id].layer_names
+                spec = self._kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
+                if not isinstance(spec, MambaSpec):
+                    raise ValueError(
+                        "CPU checkpoints require native Mamba cache geometry"
+                    )
+                states = {}
+                for name in names:
+                    # Native layer binding interprets the raw connector allocation.
+                    layer = self._vllm_config.compilation_config.static_forward_context[
+                        name
+                    ]
+                    views = tuple(layer.kv_cache)
+                    if len(views) != len(spec.shapes) or any(
+                        tensor.shape[1:] != shape or tensor.dtype != dtype
+                        for tensor, shape, dtype in zip(views, spec.shapes, spec.dtypes)
+                    ):
+                        raise ValueError(
+                            "CPU GDN cache views do not match native shapes"
+                        )
+                    states[name] = views
+                self._cpu_gdn_caches[group_id] = states
         if self._save_tokens:
             assert self._save_group is not None
             group = self._kv_cache_config.kv_cache_groups[self._save_group]
@@ -704,7 +917,13 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         page = self._kv_cache_config.kv_cache_groups[
             self._save_group
         ].kv_cache_spec.block_size
-        self._saver = AsyncSave(self._resident_decode, codec, self._save_caches, page)
+        self._saver = AsyncSave(
+            self._resident_decode,
+            codec,
+            self._save_caches,
+            page,
+            publisher=self._cpu_storage,
+        )
 
     def register_resident_history(
         self,
@@ -729,13 +948,32 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
         return True
 
     def build_connector_worker_meta(self) -> AgenticKVReady | None:
-        if not self._ready_histories and not self._disposed_histories:
+        if not (
+            self._ready_histories
+            or self._disposed_histories
+            or self._cpu_stage_results
+            or self._cpu_gpu_disposed
+            or self._cpu_copy_results
+        ):
             return None
         ready = AgenticKVReady(
-            tuple(self._ready_histories), tuple(self._disposed_histories)
+            tuple(self._ready_histories),
+            tuple(self._disposed_histories),
+            tuple(
+                (desc.entry_id, size)
+                for desc, _ in self._ready_histories
+                if self._cpu_storage is not None
+                and (size := self._cpu_storage.lookup(desc)) is not None
+            ),
+            tuple(self._cpu_stage_results),
+            tuple(self._cpu_gpu_disposed),
+            tuple(self._cpu_copy_results),
         )
         self._ready_histories.clear()
         self._disposed_histories.clear()
+        self._cpu_stage_results.clear()
+        self._cpu_gpu_disposed.clear()
+        self._cpu_copy_results.clear()
         return ready
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
@@ -746,6 +984,9 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             if worker is None:
                 raise RuntimeError("resident decode catalog is not installed")
             worker.track_admissions(connector_metadata.histories)
+            if self._cpu_storage is not None:
+                for descriptor in connector_metadata.histories.values():
+                    self._cpu_storage.mark_used(descriptor)
         super().bind_connector_metadata(connector_metadata)
 
     def prepare_model_forward(self, request_ids: list[str]) -> None:
@@ -787,7 +1028,11 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             for descriptor in metadata.retired_histories:
                 if self._resident_decode is None:
                     raise RuntimeError("history retirement requires a worker catalog")
-                self._resident_decode.retire(descriptor)
+                if self._cpu_storage is not None:
+                    if not self._cpu_storage.retire_cpu(descriptor):
+                        continue
+                else:
+                    self._resident_decode.retire(descriptor)
                 self._disposed_histories.append(descriptor)
             if (job := metadata.save_job) is not None:
                 if job.request_id not in finished_req_ids:
@@ -808,16 +1053,52 @@ class AgenticKVConnector(KVConnectorBase_V1, SupportsHMA):
             if num_bytes is not None:
                 self._ready_histories.append((job.descriptor, num_bytes))
             finished.add(job.request_id)
+        if self._cpu_storage is not None:
+            for descriptor, cpu_bytes, _ in self._cpu_storage.take_publications():
+                self._ready_histories.append((descriptor, cpu_bytes))
+            if (checkpoint_store := self._cpu_storage.checkpoint_store) is not None:
+                self._cpu_copy_results.extend(checkpoint_store.poll())
+                saving = (
+                    self._saver.pending_request_id if self._saver is not None else None
+                )
+                for req_id in (finished_req_ids | finished) - (
+                    {saving} if saving is not None else set()
+                ):
+                    checkpoint_store.discard_request(req_id)
+            if (staged := self._cpu_storage.poll()) is not None:
+                self._cpu_stage_results.append(staged)
+            while self._cpu_stage_commands and not self._cpu_storage.busy:
+                ticket = self._cpu_stage_commands.pop(0)
+                assert self._resident_decode is not None
+                if not self._cpu_storage.stage(ticket, self._resident_decode):
+                    self._cpu_stage_results.append((ticket, False, 0))
         if self._research_observations is not None:
             self._research_observations.discard(finished_req_ids)
         return finished or None, None
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
-        pass
+        if self._cpu_storage is not None and self.has_connector_metadata():
+            metadata = self._get_connector_metadata()
+            assert isinstance(metadata, AgenticKVMetadata)
+            for ticket in metadata.retired_gpu:
+                if not self._cpu_storage.retire(ticket.descriptor):
+                    raise ValueError("GPU stage retirement raced an active reader")
+                self._cpu_gpu_disposed.append(ticket)
+            self._cpu_stage_commands.extend(metadata.stages)
+            if self._cpu_storage.checkpoint_store is not None:
+                for req_id in metadata.discarded_checkpoint_sources:
+                    self._cpu_storage.checkpoint_store.discard_request(req_id)
+                for copy_ticket in metadata.checkpoint_copies:
+                    if not self._cpu_storage.checkpoint_store.submit(copy_ticket):
+                        self._cpu_copy_results.append(copy_ticket)
 
     def shutdown(self) -> None:
         if self._saver is not None:
             self._saver.close()
+        if self._cpu_storage is not None:
+            self._cpu_storage.close()
+            if self._cpu_storage.checkpoint_store is not None:
+                self._cpu_storage.checkpoint_store.close()
         if self._gdn is not None:
             self._gdn.close()
 

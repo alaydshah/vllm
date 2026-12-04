@@ -33,6 +33,8 @@ class HistoryStore:
         self._leases: dict[str, HistoryLease] = {}
         self._readers: dict[str, int] = {}
         self._index: dict[HistoryKey, str] = {}
+        self._usage: dict[str, tuple[int, int]] = {}
+        self._clock = 0
 
     def reserve(
         self, job_id: str, num_bytes: int, *, replaces: str | None = None
@@ -77,6 +79,8 @@ class HistoryStore:
         replaces = self._replacements.get(job_id)
         self._entries[history.entry_id] = history
         self._readers[history.entry_id] = 0
+        self._clock += 1
+        self._usage[history.entry_id] = (0, self._clock)
         self.resident_bytes += history.resident_bytes
         if history.key is not None:
             self._index[history.key] = history.entry_id
@@ -144,6 +148,9 @@ class HistoryStore:
         lease = HistoryLease(request_id, history)
         self._leases[request_id] = lease
         self._readers[entry_id] += 1
+        self._clock += 1
+        uses, _ = self._usage[entry_id]
+        self._usage[entry_id] = (uses + 1, self._clock)
         return lease
 
     def release(self, lease: HistoryLease) -> None:
@@ -187,4 +194,14 @@ class HistoryStore:
                 raise ValueError("cannot dispose history with active readers")
             del self._retired[history.entry_id]
             del self._readers[history.entry_id]
+            del self._usage[history.entry_id]
             self.resident_bytes -= history.resident_bytes
+
+    def is_leased(self, entry_id: str) -> bool:
+        """Existing request leases also guard optional GPU cache eviction."""
+        return bool(self._readers.get(entry_id, 0))
+
+    def eviction_candidate(self) -> SavedHistory | None:
+        """Least-used unleased history, oldest use breaking ties; no mutation."""
+        choices = [h for k, h in self._entries.items() if not self._readers[k]]
+        return min(choices, key=lambda h: self._usage[h.entry_id]) if choices else None

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 
-from vllm.agentic_kv.history import HistoryDescriptor
+from vllm.agentic_kv.history import HistoryDescriptor, HistoryKey
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -31,6 +31,8 @@ class SaveJob:
     base_history: HistoryDescriptor | None = None
     source_block_ids: tuple[int, ...] = ()
     source_tokens: int = 0
+    gdn_blocks: tuple[tuple[int, int], ...] = ()
+    page_keys: tuple[HistoryKey, ...] = ()
 
 
 class SaveCodec(Protocol):
@@ -41,6 +43,21 @@ class SaveCodec(Protocol):
     def encode(
         self, job: SaveJob, caches: Mapping[str, torch.Tensor]
     ) -> Mapping[str, HistoryLayer] | None: ...
+
+
+class SavePublisher(Protocol):
+    """Optional CPU destination; reserve before the background writer starts."""
+
+    def reserve(self, job: SaveJob) -> bool: ...
+
+    def write(
+        self,
+        job: SaveJob,
+        layers: Mapping[str, HistoryLayer],
+        stream: torch.cuda.Stream,
+    ) -> int | None: ...
+
+    def abort(self, job: SaveJob) -> None: ...
 
 
 class ObservedSaveCodec(SaveCodec, Protocol):
@@ -71,6 +88,7 @@ class ExtendingSaveCodec(SaveCodec, Protocol):
 class SaveResult:
     layers: Mapping[str, HistoryLayer] | None
     ready: torch.cuda.Event
+    published_bytes: int | None = None
 
 
 class AsyncSave:
@@ -82,11 +100,14 @@ class AsyncSave:
         codec: SaveCodec,
         caches: Mapping[str, torch.Tensor],
         block_size: int,
+        *,
+        publisher: SavePublisher | None = None,
     ) -> None:
         self.reader = reader
         self.codec = codec
         self.caches = dict(caches)
         self.block_size = block_size
+        self.publisher = publisher
         planner = reader.planner
         if self.caches.keys() != set(planner.layers) or any(
             cache.device != planner.device
@@ -121,12 +142,17 @@ class AsyncSave:
             or not 0 <= base < prefix
             or (base and not callable(getattr(self.codec, "extend", None)))
             or any(not 0 <= block < self.num_blocks for block in job.block_ids)
-            or not self.reader.can_register(job.reserved_bytes)
+            or self.publisher is None
+            and not self.reader.can_register(job.reserved_bytes)
             or not 0 < self.codec.candidate_bytes(prefix) <= job.reserved_bytes
         ):
             return False
+        if self.publisher is not None and not self.publisher.reserve(job):
+            return False
         begin = getattr(self.codec, "begin_save", None)
         if begin is not None and not begin(job):
+            if self.publisher is not None:
+                self.publisher.abort(job)
             return False
         source_ready = torch.cuda.Event()
         source_ready.record(self.reader.planner.stream)
@@ -136,6 +162,7 @@ class AsyncSave:
     def _encode(self, job: SaveJob, source_ready: torch.cuda.Event) -> SaveResult:
         with torch.inference_mode(), torch.cuda.stream(self.stream):
             self.stream.wait_event(source_ready)
+            published_bytes = None
             try:
                 if job.base_history is None:
                     layers = self.codec.encode(job, self.caches)
@@ -143,6 +170,9 @@ class AsyncSave:
                     layers = cast(ExtendingSaveCodec, self.codec).extend(
                         job, self.caches, self.reader.resolve(job.base_history)
                     )
+                if layers is not None and self.publisher is not None:
+                    published_bytes = self.publisher.write(job, layers, self.stream)
+                    layers = None
             except Exception:
                 logger.exception("Agentic KV save failed for %s", job.request_id)
                 layers = None
@@ -150,7 +180,7 @@ class AsyncSave:
             ready = torch.cuda.Event()
             ready.record(self.stream)
             ready.synchronize()
-        return SaveResult(layers, ready)
+        return SaveResult(layers, ready, published_bytes)
 
     def poll(self) -> tuple[SaveJob, int | None] | None:
         if self._pending is None or not self._pending[1].done():
@@ -158,7 +188,9 @@ class AsyncSave:
         job, future = self._pending
         # A failure to establish GPU completion must never release source pages.
         result = future.result()
-        num_bytes = None
+        num_bytes = result.published_bytes
+        if self.publisher is not None and num_bytes is None:
+            self.publisher.abort(job)
         if result.layers is not None:
             try:
                 num_bytes = self.reader.register(
@@ -175,6 +207,8 @@ class AsyncSave:
     def close(self) -> None:
         self._executor.shutdown(wait=True)
         if self._pending is not None:
+            if self.publisher is not None:
+                self.publisher.abort(self._pending[0])
             finish = getattr(self.codec, "finish_save", None)
             if finish is not None:
                 finish(self._pending[0])
